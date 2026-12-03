@@ -1,0 +1,25 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Node / pnpm
+node_modules/
+dist/
+build/
+.svelte-kit/
+.vite/
+
+# Tauri
+apps/tunify/src-tauri/gen/schemas/
+apps/tunify/src-tauri/gen/android/
+apps/tunify/src-tauri/gen/apple/
+
+# Environment & local data
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.DS_Store
+Thumbs.db

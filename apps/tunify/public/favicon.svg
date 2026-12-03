@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1b1d24" />
+      <stop offset="100%" stop-color="#0b0c0f" />
+    </linearGradient>
+    <radialGradient id="vinyl" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#191b21" />
+      <stop offset="68%" stop-color="#0a0b0e" />
+      <stop offset="100%" stop-color="#1c1f26" />
+    </radialGradient>
+    <linearGradient id="sheen" x1="80" y1="80" x2="432" y2="432" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22" />
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.16" />
+    </linearGradient>
+    <linearGradient id="arm" x1="360" y1="78" x2="310" y2="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f3f4f6" />
+      <stop offset="100%" stop-color="#9ca3af" />
+    </linearGradient>
+  </defs>
+
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bg)" stroke="#ffffff" stroke-opacity="0.1" stroke-width="4" />
+
+  <!-- Subtle diagonal studio paper flash at top-right corner -->
+  <path d="M352 24 H376 C437.856 24 488 74.144 488 136 V320 L352 24 Z" fill="#e5dec9" fill-opacity="0.12" />
+
+  <!-- Vinyl Platter -->
+  <circle cx="242" cy="264" r="172" fill="url(#vinyl)" stroke="#050608" stroke-width="10" />
+  <circle cx="242" cy="264" r="172" fill="url(#sheen)" />
+
+  <!-- Grooves -->
+  <circle cx="242" cy="264" r="146" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2" />
+  <circle cx="242" cy="264" r="124" stroke="#ffffff" stroke-opacity="0.07" stroke-width="2" />
+  <circle cx="242" cy="264" r="102" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2" />
+
+  <!-- Signal Crimson Center Label -->
+  <circle cx="242" cy="264" r="70" fill="#eb3223" />
+  <circle cx="242" cy="264" r="46" fill="#121316" />
+  <circle cx="242" cy="264" r="14" fill="#f2efe9" />
+
+  <!-- Tonearm Pivot & Arm -->
+  <circle cx="404" cy="112" r="24" fill="#d1d5db" stroke="#0b0c0f" stroke-width="6" />
+  <path d="M404 112 L374 268 L344 306" stroke="url(#arm)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" />
+  <rect x="318" y="294" width="38" height="54" rx="8" transform="rotate(34 337 321)" fill="#181a20" stroke="#ffffff" stroke-opacity="0.22" stroke-width="3" />
+  <circle cx="329" cy="332" r="6" fill="#eb3223" />
+</svg>

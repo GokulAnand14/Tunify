@@ -1,0 +1,50 @@
+name: Bug report
+description: Report a crash, playback issue, or UI bug in Tunify
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for reporting a bug. Include exact steps and platform details so we can reproduce it.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Android
+        - iOS
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version or commit
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Tunify
+        2. Search for a track
+        3. Click Play
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or inspector output
+      description: Paste any relevant terminal logs, console output, or Inspector panel details. Do not include API keys.
+      render: text

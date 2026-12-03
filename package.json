@@ -1,0 +1,15 @@
+{
+  "name": "tunify-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "license": "GPL-3.0-only",
+  "packageManager": "pnpm@11.7.0",
+  "scripts": {
+    "dev": "pnpm --filter @tunify/app tauri dev",
+    "dev:web": "pnpm --filter @tunify/app dev",
+    "build": "pnpm --filter @tunify/app tauri build",
+    "build:web": "pnpm --filter @tunify/app build",
+    "check": "pnpm -r check && cargo check --workspace",
+    "test": "cargo test --workspace"
+  }
+}
