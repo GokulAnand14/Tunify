@@ -19,7 +19,7 @@
     "youtubei.js": "^18.3.0"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^5.0.3",
+    "@sveltejs/vite-plugin-svelte": "^7.3.2",
     "@tauri-apps/cli": "^2.4.0",
     "svelte": "^5.28.0",
     "svelte-check": "^4.1.6",
