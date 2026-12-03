@@ -15,7 +15,7 @@
     "@tunify/shared-types": "workspace:*",
     "bgutils-js": "^4.0.3",
     "googlevideo": "^5.1.0",
-    "lucide-svelte": "^0.511.0",
+    "lucide-svelte": "^1.0.1",
     "youtubei.js": "^18.3.0"
   },
   "devDependencies": {
