@@ -5520,7 +5520,7 @@ dependencies = [
 name = "tunify-core"
 version = "0.1.0"
 dependencies = [
- "rand 0.9.5",
+ "rand 0.10.4",
  "rusqlite",
  "serde",
  "serde_json",
