@@ -62,12 +62,13 @@
     if (disabled || durationSecs <= 0) return;
     dragging = true;
     dragRatio = ratioFromPointer(e.clientX);
+    if (e.pointerType !== "touch") hoverRatio = dragRatio;
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
 
   function handlePointerMove(e: PointerEvent) {
     const r = ratioFromPointer(e.clientX);
-    hoverRatio = r;
+    if (e.pointerType !== "touch") hoverRatio = r;
     if (dragging) dragRatio = r;
   }
 
@@ -75,6 +76,7 @@
     if (!dragging) return;
     const finalRatio = ratioFromPointer(e.clientX);
     dragging = false;
+    if (e.pointerType === "touch") hoverRatio = null;
     onSeek(finalRatio * durationSecs);
   }
 </script>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import {
     AlertOctagon,
     ArrowLeft,
@@ -7,12 +8,19 @@
     History,
     KeyRound,
     Library,
+    RefreshCw,
     Save,
     Trash2,
     Upload,
   } from "lucide-svelte";
-  import type { AppSettings, AudioQuality, PlaybackState } from "@tunify/shared-types";
+  import type {
+    AppSettings,
+    AudioQuality,
+    PlaybackState,
+    UpdateInfo,
+  } from "@tunify/shared-types";
   import { tunifyApi } from "../api";
+  import { isMobileRuntime } from "../platform";
   import ConfirmDangerDialog from "./ConfirmDangerDialog.svelte";
 
   export type DeckTheme = "paper" | "crimson" | "noir";
@@ -22,6 +30,9 @@
   interface Props {
     settings: AppSettings;
     deckTheme: DeckTheme;
+    updateInfo?: UpdateInfo | null;
+    onUpdateChecked?: (next: UpdateInfo) => void;
+    onOpenUpdate?: () => void;
     onThemeChange: (next: DeckTheme) => void;
     onSaved: (next: AppSettings) => void;
     onLibraryChanged: () => Promise<void> | void;
@@ -32,6 +43,9 @@
   let {
     settings,
     deckTheme,
+    updateInfo = null,
+    onUpdateChecked,
+    onOpenUpdate,
     onThemeChange,
     onSaved,
     onLibraryChanged,
@@ -70,6 +84,7 @@
   ];
 
   const CACHE_PRESETS = [512, 1024, 4096];
+  const isMobile = isMobileRuntime();
 
   let aiEnabled = $state(false);
   let aiModel = $state("minimaxai/minimax-m3.1-flash");
@@ -84,13 +99,46 @@
 
   let pendingDanger = $state<DangerActionKind>(null);
   let dangerBusy = $state(false);
+  let appVersion = $state("0.1.0");
+  let checkingUpdates = $state(false);
+  let updateNote = $state("");
+
+  onMount(() => {
+    void tunifyApi
+      .getAppVersion()
+      .then((v) => {
+        if (v) appVersion = v;
+      })
+      .catch(() => {});
+  });
+
+  async function checkUpdates() {
+    checkingUpdates = true;
+    updateNote = "";
+    errorMsg = "";
+    try {
+      const next = await tunifyApi.checkForUpdate();
+      appVersion = next.current_version;
+      onUpdateChecked?.(next);
+      if (next.update_available) {
+        updateNote = `Update available: v${next.latest_version}`;
+        onOpenUpdate?.();
+      } else {
+        updateNote = `Up to date (v${next.current_version}).`;
+      }
+    } catch (e) {
+      errorMsg = String(e);
+    } finally {
+      checkingUpdates = false;
+    }
+  }
 
   let dangerConfig = $derived.by(() => {
     if (pendingDanger === "cache") {
       return {
-        title: "Clear disk audio cache?",
-        description: "Removes downloaded stream files from disk. Liked songs, playlists, and settings stay untouched.",
-        items: ["Cached M4A/Opus audio tracks on disk"],
+        title: "Clear audio cache?",
+        description: "Removes cached stream files from local storage. Liked songs, playlists, and settings stay untouched.",
+        items: ["Cached M4A/Opus audio tracks"],
         confirmLabel: "Clear Cache",
         requirePhrase: undefined,
       };
@@ -346,7 +394,7 @@
 
     <div class="control-block">
       <div class="cache-head">
-        <span class="ctrl-label">Disk audio cache cap (MB)</span>
+        <span class="ctrl-label">Audio cache limit (MB)</span>
         <div class="preset-chips">
           {#each CACHE_PRESETS as mb (mb)}
             <button
@@ -431,13 +479,45 @@
     </div>
   </div>
 
+  <div class="studio-section">
+    <span class="sec-idx mono">05 // UPDATES</span>
+    <div class="danger-row">
+      <div class="danger-info">
+        <strong>Tunify v{updateInfo?.current_version ?? appVersion}</strong>
+        <span>
+          {#if updateNote}
+            {updateNote}
+          {:else if updateInfo?.update_available}
+            New release v{updateInfo.latest_version} is available on GitHub
+          {:else}
+            {isMobile
+              ? "Checks GitHub Releases for new Android builds"
+              : "Checks GitHub Releases for new desktop and Android builds"}
+          {/if}
+        </span>
+      </div>
+      <div class="row-actions">
+        {#if updateInfo?.update_available && onOpenUpdate}
+          <button type="button" class="pill-save" onclick={onOpenUpdate}>
+            <Download size={13} />
+            <span>Update to v{updateInfo.latest_version}</span>
+          </button>
+        {/if}
+        <button type="button" class="pill-btn" disabled={checkingUpdates} onclick={checkUpdates}>
+          <RefreshCw size={13} />
+          <span>{checkingUpdates ? "Checking..." : "Check for updates"}</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <div class="studio-section danger-zone">
-    <span class="sec-idx danger mono">05 // DANGER ZONE</span>
+    <span class="sec-idx danger mono">06 // DANGER ZONE</span>
 
     <div class="danger-rows">
       <div class="danger-row">
         <div class="danger-info">
-          <strong>Clear disk audio cache</strong>
+          <strong>Clear audio cache</strong>
           <span>Deletes cached track files while keeping playlists and settings</span>
         </div>
         <button

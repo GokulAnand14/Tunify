@@ -239,7 +239,7 @@
   {#if filter === "playlists"}
     <div class="playlist-rail">
       {#if playlists.length === 0}
-        <span class="pl-empty-note">No playlists yet. Click "+ New / Import" to create one.</span>
+        <span class="pl-empty-note">No playlists yet. Use "+ New / Import" to create one.</span>
       {:else}
         {#each playlists as pl (pl.id)}
           {@const isCurrentPl = selectedPlaylist?.playlist.id === pl.id}
@@ -1087,8 +1087,32 @@
     }
 
     .crate-shell {
-      padding: 60px 14px 14px;
+      padding: calc(64px + env(safe-area-inset-top, 0px)) 14px 14px;
+      gap: 12px;
+    }
+
+    .crate-header {
       gap: 10px;
+    }
+
+    .header-right {
+      width: 100%;
+      justify-content: space-between;
+    }
+
+    .mini-pill {
+      min-height: 34px;
+      padding: 6px 12px;
+    }
+
+    .mode-toggle button {
+      width: 34px;
+      height: 32px;
+    }
+
+    .drawer-form {
+      flex-direction: column;
+      align-items: stretch;
     }
 
     .filter-strip {

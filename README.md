@@ -55,6 +55,22 @@ pnpm --filter @tunify/app tauri android init
 pnpm --filter @tunify/app tauri android dev
 ```
 
+## Updates and releases
+
+Tunify checks `GokulAnand14/Tunify` GitHub Releases on launch (and from **Settings -> Updates**) and prompts when a newer version is available with a direct download link for your platform (`.exe`/`.msi`, `.dmg`, `.AppImage`/`.deb`, or `.apk`).
+
+To publish a new release across desktop and Android:
+
+1. Bump the version in `Cargo.toml`, `package.json`, `apps/tunify/package.json`, and `apps/tunify/src-tauri/tauri.conf.json`.
+2. Commit the version bump, then tag and push:
+
+```bash
+git tag v0.2.0
+git push origin main --tags
+```
+
+The [release workflow](.github/workflows/release.yml) builds desktop installers and an Android APK and attaches them to the GitHub Release.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development workflow, formatting, and pull request checks.

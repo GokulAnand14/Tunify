@@ -13,12 +13,14 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
 tunify-core.workspace = true
 tunify-yt.workspace = true
 tunify-audio.workspace = true
 tunify-ai.workspace = true
 tunify-lyrics.workspace = true
 tokio.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

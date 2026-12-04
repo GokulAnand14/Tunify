@@ -2,6 +2,7 @@
   import { Heart, MoreHorizontal } from "lucide-svelte";
   import type { Playlist, Track } from "@tunify/shared-types";
   import { formatArtists, formatDuration } from "../format";
+  import { isTouchLayout } from "../platform";
   import TrackArtwork from "./TrackArtwork.svelte";
 
   export type DeckSource = "queue" | "charts" | "history" | "liked";
@@ -53,7 +54,7 @@
 <div class="deck-list-pane">
   <div class="deck-tabs">
     <button class:selected={source === "queue"} onclick={() => onSelectSource("queue")}>
-      A Side / Queue
+      {isTouchLayout() ? "Queue" : "A Side / Queue"}
     </button>
     <button class:selected={source === "charts"} onclick={() => onSelectSource("charts")}>
       Top Charts
@@ -77,7 +78,9 @@
       <div class="empty-deck">
         <span>
           {source === "queue"
-            ? "Pick a song from Charts or press / to search."
+            ? isTouchLayout()
+              ? "Pick a song from Top Charts or tap Search."
+              : "Pick a song from Charts or press / to search."
             : "No tracks in this deck yet."}
         </span>
       </div>
@@ -353,13 +356,34 @@
       padding: 18px 16px 20px;
     }
 
+    .deck-tabs {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+      gap: 16px;
+    }
+
+    .deck-tabs::-webkit-scrollbar {
+      display: none;
+    }
+
+    .deck-tabs button {
+      flex-shrink: 0;
+      padding: 6px 2px;
+      font-size: 12.5px;
+    }
+
+    .deck-row {
+      padding: 9px 12px 9px 10px;
+    }
+
     .quick-actions {
       opacity: 0.9;
     }
 
     .q-btn {
-      width: 30px;
-      height: 30px;
+      width: 34px;
+      height: 34px;
     }
   }
 </style>

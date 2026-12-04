@@ -94,6 +94,7 @@
 
 * {
   box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
 }
 
 html,
@@ -132,6 +133,12 @@ button {
   -webkit-user-drag: none;
 }
 
+button,
+[role="button"],
+a {
+  touch-action: manipulation;
+}
+
 button {
   background: none;
   border: none;
@@ -142,6 +149,12 @@ button {
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+@media (hover: none) {
+  :focus-visible {
+    outline: none;
+  }
 }
 
 ::-webkit-scrollbar {

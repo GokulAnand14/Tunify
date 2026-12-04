@@ -136,3 +136,16 @@ export interface AudioLevel {
   bass: number;
   peak: number;
 }
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  download_url: string;
+  asset_name?: string;
+  published_at?: string;
+  platform: string;
+}

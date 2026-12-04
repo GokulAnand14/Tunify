@@ -31,6 +31,7 @@
     SearchSuggestions,
     Track,
     TransparencySnapshot,
+    UpdateInfo,
   } from "@tunify/shared-types";
   import { tunifyApi } from "./lib/api";
   import { dedupeTracks, formatArtists } from "./lib/format";
@@ -46,11 +47,13 @@
   import SettingsPanel, { type DeckTheme } from "./lib/components/SettingsPanel.svelte";
   import TrackArtwork from "./lib/components/TrackArtwork.svelte";
   import TurntableStage from "./lib/components/TurntableStage.svelte";
+  import UpdateDialog from "./lib/components/UpdateDialog.svelte";
   import WaveformScrubber from "./lib/components/WaveformScrubber.svelte";
 
   type NavTab = "deck" | "library" | "ai" | "inspector" | "settings";
 
   const THEME_STORAGE_KEY = "tunify.deckTheme";
+  const SKIPPED_UPDATE_KEY = "tunify.skippedUpdateVersion";
 
   let activeTab = $state<NavTab>("deck");
   let deckTheme = $state<DeckTheme>("paper");
@@ -111,6 +114,8 @@
   let snapshot = $state<TransparencySnapshot | undefined>(undefined);
   let audioLevel = $state<AudioLevel>({ level: 0, bass: 0, peak: 0 });
   let mobileAudio = $state<MobileAudioController | null>(null);
+  let updateInfo = $state<UpdateInfo | null>(null);
+  let updateDialogOpen = $state(false);
 
   let likedIds = $derived(new Set(likedTracks.map((t) => t.id)));
 
@@ -200,6 +205,23 @@
       }
 
       loadHome();
+
+      void tunifyApi
+        .checkForUpdate()
+        .then((info) => {
+          updateInfo = info;
+          if (!info.update_available) return;
+          let skipped = "";
+          try {
+            skipped = localStorage.getItem(SKIPPED_UPDATE_KEY) ?? "";
+          } catch {
+            // ignore storage failure
+          }
+          if (skipped !== info.latest_version) {
+            updateDialogOpen = true;
+          }
+        })
+        .catch(() => {});
 
       unlisten = await tunifyApi.onPlaybackState((nextState) => {
         playback = nextState;
@@ -804,6 +826,9 @@
           <SettingsPanel
             {settings}
             {deckTheme}
+            {updateInfo}
+            onUpdateChecked={(next) => (updateInfo = next)}
+            onOpenUpdate={() => (updateDialogOpen = true)}
             onThemeChange={(next) => (deckTheme = next)}
             onSaved={(next) => {
               settings = next;
@@ -817,6 +842,7 @@
               deckTheme = "paper";
               try {
                 localStorage.removeItem(THEME_STORAGE_KEY);
+                localStorage.removeItem(SKIPPED_UPDATE_KEY);
               } catch {
                 // ignore storage failure
               }
@@ -1017,6 +1043,19 @@
         deckLyricsOpen = !deckLyricsOpen;
       } else {
         activeTab = tab;
+      }
+    }}
+  />
+
+  <UpdateDialog
+    open={updateDialogOpen}
+    info={updateInfo}
+    onClose={() => (updateDialogOpen = false)}
+    onSkip={(version) => {
+      try {
+        localStorage.setItem(SKIPPED_UPDATE_KEY, version);
+      } catch {
+        // ignore storage failure
       }
     }}
   />

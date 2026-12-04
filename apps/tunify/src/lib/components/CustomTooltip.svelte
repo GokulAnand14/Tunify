@@ -32,6 +32,7 @@
     };
 
     const onPointerOver = (e: PointerEvent) => {
+      if (e.pointerType === "touch") return;
       const el = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-tip]");
       if (!el) {
         if (activeTarget) hide();

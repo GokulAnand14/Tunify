@@ -6,6 +6,7 @@
   "windows": ["main"],
   "permissions": [
     "core:default",
+    "opener:default",
     "native-audio:default"
   ]
 }

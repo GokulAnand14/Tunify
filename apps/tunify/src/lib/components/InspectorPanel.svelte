@@ -2,6 +2,7 @@
   import { ArrowLeft, RefreshCw, ShieldCheck, Trash2 } from "lucide-svelte";
   import type { TransparencySnapshot } from "@tunify/shared-types";
   import { formatBytes, formatDuration } from "../format";
+  import { isMobileRuntime } from "../platform";
   import ConfirmDangerDialog from "./ConfirmDangerDialog.svelte";
 
   interface Props {
@@ -13,13 +14,14 @@
   }
 
   let { snapshot, cacheMaxMb = 1024, onRefresh, onClearCache, onBack }: Props = $props();
+  const isMobile = isMobileRuntime();
 
   let confirmCacheClear = $state(false);
   let clearing = $state(false);
 
   let streamStatusLabel = $derived.by(() => {
     if (!snapshot?.active_stream) return "STANDBY";
-    return snapshot.active_stream.cached ? "DISK CACHE HIT" : "DIRECT STREAM";
+    return snapshot.active_stream.cached ? "LOCAL CACHE HIT" : "DIRECT STREAM";
   });
 
   let cacheRatio = $derived.by(() => {
@@ -82,7 +84,7 @@
       <div class="metric-box">
         <span class="metric-tag mono">01 // TRACKS</span>
         <strong class="metric-val mono">{snapshot.cached_tracks}</strong>
-        <span class="metric-sub">Audio files on disk</span>
+        <span class="metric-sub">Audio files cached</span>
       </div>
 
       <div class="metric-box">
@@ -122,9 +124,11 @@
         <span class="arrow">→</span>
         <span class="node" class:lit={Boolean(snapshot.active_stream)}>LOCAL PROXY</span>
         <span class="arrow">→</span>
-        <span class="node" class:lit={Boolean(snapshot.active_stream?.cached)}>DISK CACHE</span>
+        <span class="node" class:lit={Boolean(snapshot.active_stream?.cached)}>LOCAL CACHE</span>
         <span class="arrow">→</span>
-        <span class="node" class:lit={Boolean(snapshot.active_stream)}>RODIO ENGINE</span>
+        <span class="node" class:lit={Boolean(snapshot.active_stream)}>
+          {isMobile ? "NATIVE AUDIO" : "RODIO ENGINE"}
+        </span>
       </div>
 
       {#if snapshot.active_stream}

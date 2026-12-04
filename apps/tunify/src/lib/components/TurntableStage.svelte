@@ -3,6 +3,7 @@
   import { AlignLeft, Disc3, Heart, Pause, Play, Radio } from "lucide-svelte";
   import type { AudioLevel, LyricsResult, PlaybackState, Playlist, Track } from "@tunify/shared-types";
   import { formatArtists, formatDuration } from "../format";
+  import { isTouchLayout } from "../platform";
   import DeckTrackList, { type DeckSource } from "./DeckTrackList.svelte";
   import LyricsPanel from "./LyricsPanel.svelte";
   import TrackArtwork from "./TrackArtwork.svelte";
@@ -346,7 +347,8 @@
     }
   }
 
-  function handlePlatterPointerEnter() {
+  function handlePlatterPointerEnter(e: PointerEvent) {
+    if (e.pointerType === "touch") return;
     isHovering = true;
     clearHoverTipTimer();
     hoverTipTimer = setTimeout(() => {
@@ -462,7 +464,7 @@
             </button>
             <button type="button" class="pill-ghost small" onclick={onToggleLyrics}>
               <span>Overview</span>
-              <span class="mono key-cap">L</span>
+              <span class="mono key-cap hide-touch">L</span>
             </button>
           </div>
         </div>
@@ -553,7 +555,7 @@
               onclick={() => !isLoading && onToggleLyrics()}
             >
               <span class="info-label">
-                {isLoading ? "Buffering" : "Synced Lyrics · L to expand"}
+                {isLoading ? "Buffering" : isTouchLayout() ? "Synced Lyrics · Tap to expand" : "Synced Lyrics · L to expand"}
               </span>
               <p class="info-copy">
                 {#if isLoading}
@@ -636,7 +638,7 @@
         onpointerup={() => finishPlatterDrag(true)}
         onpointercancel={() => finishPlatterDrag(false)}
         onfocus={(e) => {
-          if ((e.currentTarget as HTMLElement).matches(":focus-visible")) {
+          if (!isTouchLayout() && (e.currentTarget as HTMLElement).matches(":focus-visible")) {
             isFocused = true;
           }
         }}
@@ -1388,6 +1390,10 @@
   }
 
   @media (max-width: 980px) {
+    .hide-touch {
+      display: none;
+    }
+
     .turntable-shell {
       display: flex;
       flex-direction: column;
@@ -1399,7 +1405,7 @@
       order: 1;
       margin-left: 0;
       clip-path: none;
-      padding: 274px 20px 24px;
+      padding: calc(256px + env(safe-area-inset-top, 0px)) 18px 22px;
       align-items: flex-start;
       justify-content: center;
       flex-shrink: 0;
@@ -1409,7 +1415,7 @@
       content: "";
       position: absolute;
       inset: 0 0 auto 0;
-      height: 178px;
+      height: calc(168px + env(safe-area-inset-top, 0px));
       background: var(--deck-bg);
       clip-path: polygon(0 0, 100% 0, 100% 66%, 0 100%);
       z-index: 1;
@@ -1440,11 +1446,16 @@
     .platter-anchor {
       display: block;
       left: 50%;
-      top: 162px;
+      top: calc(154px + env(safe-area-inset-top, 0px));
       transform: translate(-50%, -50%);
-      width: 204px;
-      height: 204px;
+      width: 196px;
+      height: 196px;
       z-index: 7;
+    }
+
+    .pill-main,
+    .pill-ghost {
+      min-height: 40px;
     }
 
     .vinyl-label {

@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.4.0",
+    "@tauri-apps/plugin-opener": "^2.7.3",
     "@tunify/shared-types": "workspace:*",
     "bgutils-js": "^4.0.3",
     "googlevideo": "^5.1.0",

@@ -1,4 +1,5 @@
 mod media_keys;
+mod updater;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1136,6 +1137,16 @@ async fn ai_analyze_lyrics(
         .map_err(map_err)
 }
 
+#[tauri::command]
+async fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+async fn check_for_update() -> Result<updater::UpdateInfo, String> {
+    updater::check_github_release().await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -1145,7 +1156,7 @@ pub fn run() {
         )
         .try_init();
 
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let builder = builder.plugin(tauri_plugin_native_audio::init());
@@ -1477,6 +1488,8 @@ pub fn run() {
             ai_generate_playlist,
             ai_suggest_next,
             ai_analyze_lyrics,
+            get_app_version,
+            check_for_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tunify");

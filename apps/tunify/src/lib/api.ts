@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   AiPlaylistSuggestion,
   AppSettings,
@@ -13,7 +14,16 @@ import type {
   SearchSuggestions,
   Track,
   TransparencySnapshot,
+  UpdateInfo,
 } from "@tunify/shared-types";
+
+export async function openExternalUrl(url: string): Promise<void> {
+  try {
+    await openUrl(url);
+  } catch {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
 
 export interface AiPlaylistResult {
   suggestion: AiPlaylistSuggestion;
@@ -108,6 +118,9 @@ export const tunifyApi = {
   aiSuggestNext: (count = 5) => invoke<Track[]>("ai_suggest_next", { count }),
   aiAnalyzeLyrics: (track: Track, lyrics: string, targetLanguage?: string) =>
     invoke<string>("ai_analyze_lyrics", { track, lyrics, targetLanguage }),
+
+  getAppVersion: () => invoke<string>("get_app_version"),
+  checkForUpdate: () => invoke<UpdateInfo>("check_for_update"),
 
   onPlaybackState: (cb: (state: PlaybackState) => void): Promise<UnlistenFn> =>
     listen<PlaybackState>("tunify://playback-state", (event) => cb(event.payload)),
