@@ -239,4 +239,27 @@
     flex-direction: column;
     gap: 2px;
   }
+
+  @media (max-width: 600px) {
+    .prompt-box {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .prompt-box .btn-primary {
+      justify-content: center;
+      min-height: 40px;
+    }
+
+    .res-actions {
+      width: 100%;
+      flex-wrap: wrap;
+    }
+
+    .res-actions > button {
+      flex: 1;
+      justify-content: center;
+      min-height: 38px;
+    }
+  }
 </style>

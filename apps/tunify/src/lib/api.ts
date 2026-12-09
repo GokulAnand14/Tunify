@@ -78,6 +78,8 @@ export const tunifyApi = {
     invoke<PlaybackState>("enqueue_track", { track, playNext }),
   removeFromQueue: (index: number) => invoke<PlaybackState>("remove_from_queue", { index }),
   getPlaybackState: () => invoke<PlaybackState>("get_playback_state"),
+  setIncognitoMode: (enabled: boolean) =>
+    invoke<PlaybackState>("set_incognito_mode", { enabled }),
   mobileSyncAudio: (positionSecs?: number, durationSecs?: number, ended?: boolean) =>
     invoke<PlaybackState>("mobile_sync_audio", { positionSecs, durationSecs, ended }),
 

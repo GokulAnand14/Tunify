@@ -328,4 +328,25 @@
     opacity: 0.45;
     cursor: not-allowed;
   }
+
+  @media (max-width: 560px) {
+    .danger-backdrop {
+      padding: max(16px, env(safe-area-inset-top, 0px)) 14px max(16px, env(safe-area-inset-bottom, 0px));
+    }
+
+    .danger-modal {
+      padding: 18px;
+    }
+
+    .danger-actions {
+      flex-direction: column-reverse;
+    }
+
+    .btn-cancel,
+    .btn-danger {
+      width: 100%;
+      min-height: 42px;
+      text-align: center;
+    }
+  }
 </style>

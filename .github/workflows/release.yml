@@ -129,6 +129,8 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm --filter @tunify/app tauri android init
+          cp -r apps/tunify/src-tauri/icons/android/* apps/tunify/src-tauri/gen/android/app/src/main/res/
+          rm -f apps/tunify/src-tauri/gen/android/app/src/main/res/drawable/ic_launcher_background.xml apps/tunify/src-tauri/gen/android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml
 
       - name: Build and upload Android APK
         uses: tauri-apps/tauri-action@v0

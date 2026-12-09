@@ -343,4 +343,29 @@
     background: var(--accent-hover);
     transform: translateY(-1px);
   }
+
+  @media (max-width: 560px) {
+    .update-backdrop {
+      padding: max(16px, env(safe-area-inset-top, 0px)) 14px max(16px, env(safe-area-inset-bottom, 0px));
+    }
+
+    .update-modal {
+      padding: 18px;
+    }
+
+    .update-actions {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .right-actions {
+      justify-content: stretch;
+    }
+
+    .right-actions > button {
+      flex: 1;
+      justify-content: center;
+      min-height: 40px;
+    }
+  }
 </style>

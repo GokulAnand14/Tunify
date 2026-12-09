@@ -1080,6 +1080,16 @@
       font-size: 46px;
     }
 
+    .pill-save,
+    .pill-back,
+    .pill-btn {
+      min-height: 38px;
+    }
+
+    .fields-grid {
+      grid-template-columns: 1fr;
+    }
+
     .seg-group {
       grid-template-columns: 1fr;
     }
@@ -1092,6 +1102,7 @@
     .danger-outline,
     .danger-solid {
       width: 100%;
+      min-height: 40px;
       justify-content: center;
     }
   }

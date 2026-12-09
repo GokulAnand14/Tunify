@@ -10,6 +10,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tunify_ai::NvidiaNimClient;
 use tunify_audio::{AudioCache, LocalProxyServer};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use tunify_audio::StreamTarget;
 use tunify_core::{
     AiPlaylistSuggestion, AppSettings, AudioQuality, Database, LibraryExport, LyricsResult,
     PlaybackDispatch, PlaybackState, PlaybackStatus, Playlist, PlaylistDetail, QueueManager,
@@ -60,6 +62,7 @@ struct TunifyAppState {
     proxy: LocalProxyServer,
     queue: Mutex<QueueManager>,
     playback: Mutex<PlaybackState>,
+    incognito: AtomicBool,
     sponsor_skipped: AtomicU64,
     bg_req_seq: AtomicU64,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -68,6 +71,12 @@ struct TunifyAppState {
     media_keys: Mutex<Option<MediaKeyBridge>>,
     #[cfg(any(target_os = "android", target_os = "ios"))]
     mobile_player: MobilePlayer,
+}
+
+impl TunifyAppState {
+    fn is_incognito(&self) -> bool {
+        self.incognito.load(Ordering::Relaxed)
+    }
 }
 
 type SharedState = Arc<TunifyAppState>;
@@ -129,48 +138,14 @@ fn spawn_sponsorblock_lookup(app: AppHandle, state: Arc<TunifyAppState>, video_i
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_cached_playback(
+fn finalize_started_playback(
     app: &AppHandle,
     state: &SharedState,
     track: &Track,
-    cached_path: PathBuf,
-    codec: String,
-    bitrate_kbps: u32,
-    source_host: String,
-    loudness_db: Option<f32>,
+    decoded_secs: Option<f64>,
+    stream_info: StreamInfo,
     sponsorblock_enabled: bool,
-) -> Result<PlaybackState, String> {
-    let proxy_url = format!("{}/stream/{}", state.proxy.base_url(), track.id);
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let volume = state
-        .playback
-        .lock()
-        .expect("playback mutex poisoned")
-        .volume;
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let decoded_secs = state
-        .player
-        .load_and_play(cached_path.clone(), volume, loudness_db)
-        .map_err(|e| {
-            let mut pb = state.playback.lock().expect("playback mutex poisoned");
-            pb.status = PlaybackStatus::Error;
-            pb.error = Some(e.to_string());
-            e.to_string()
-        })?;
-
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let decoded_secs: Option<f64> = {
-        let volume = state
-            .playback
-            .lock()
-            .expect("playback mutex poisoned")
-            .volume;
-        state.mobile_player.load_url(proxy_url.clone(), volume);
-        None
-    };
-
+) -> PlaybackState {
     let mut effective_track = track.clone();
     let effective_duration = if track.duration_secs > 0 {
         track.duration_secs as f64
@@ -181,19 +156,9 @@ fn start_cached_playback(
         0.0
     };
 
-    let stream_info = StreamInfo {
-        video_id: track.id.clone(),
-        codec,
-        bitrate_kbps,
-        sample_rate_hz: Some(44_100),
-        source_host,
-        proxy_url,
-        cached: true,
-        cache_path: Some(cached_path.to_string_lossy().to_string()),
-        sponsorblock_segments: Vec::new(),
-    };
-
-    let _ = state.db.record_play(&effective_track);
+    if !state.is_incognito() {
+        let _ = state.db.record_play(&effective_track);
+    }
 
     let (mut queue_snapshot, queue_index) = {
         let q = state.queue.lock().expect("queue mutex poisoned");
@@ -225,7 +190,85 @@ fn start_cached_playback(
         spawn_sponsorblock_lookup(app.clone(), state.clone(), track.id.clone());
     }
 
-    Ok(snap)
+    snap
+}
+
+enum PlaybackAudioSource {
+    CachedFile(PathBuf),
+    EphemeralBytes(Vec<u8>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_resolved_playback(
+    app: &AppHandle,
+    state: &SharedState,
+    track: &Track,
+    audio_source: PlaybackAudioSource,
+    codec: String,
+    bitrate_kbps: u32,
+    source_host: String,
+    loudness_db: Option<f32>,
+    sponsorblock_enabled: bool,
+) -> Result<PlaybackState, String> {
+    let proxy_url = format!("{}/stream/{}", state.proxy.base_url(), track.id);
+    let (cached, cache_path) = match &audio_source {
+        PlaybackAudioSource::CachedFile(path) => (true, Some(path.to_string_lossy().to_string())),
+        PlaybackAudioSource::EphemeralBytes(_) => (false, None),
+    };
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let volume = state
+        .playback
+        .lock()
+        .expect("playback mutex poisoned")
+        .volume;
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let decoded_secs = match audio_source {
+        PlaybackAudioSource::CachedFile(path) => state.player.load_and_play(path, volume, loudness_db),
+        PlaybackAudioSource::EphemeralBytes(bytes) => {
+            state.player.load_and_play_bytes(bytes, volume, loudness_db)
+        }
+    }
+    .map_err(|e| {
+        let mut pb = state.playback.lock().expect("playback mutex poisoned");
+        pb.status = PlaybackStatus::Error;
+        pb.error = Some(e.to_string());
+        e.to_string()
+    })?;
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let decoded_secs: Option<f64> = {
+        let _ = (audio_source, loudness_db);
+        let volume = state
+            .playback
+            .lock()
+            .expect("playback mutex poisoned")
+            .volume;
+        state.mobile_player.load_url(proxy_url.clone(), volume);
+        None
+    };
+
+    let stream_info = StreamInfo {
+        video_id: track.id.clone(),
+        codec,
+        bitrate_kbps,
+        sample_rate_hz: Some(44_100),
+        source_host,
+        proxy_url,
+        cached,
+        cache_path,
+        sponsorblock_segments: Vec::new(),
+    };
+
+    Ok(finalize_started_playback(
+        app,
+        state,
+        track,
+        decoded_secs,
+        stream_info,
+        sponsorblock_enabled,
+    ))
 }
 
 async fn play_track_internal(
@@ -240,13 +283,15 @@ async fn play_track_internal(
         (q.tracks().to_vec(), q.current_index())
     };
 
+    state.proxy.clear_ephemeral().await;
+
     if let Some(cached_path) = state.cache.find_cached(&track.id) {
         let codec = infer_codec_from_ext(&cached_path).to_string();
-        let snap = match start_cached_playback(
+        let snap = match start_resolved_playback(
             app,
             state,
             &track,
-            cached_path,
+            PlaybackAudioSource::CachedFile(cached_path),
             codec,
             128,
             "local-cache".to_string(),
@@ -285,6 +330,115 @@ async fn play_track_internal(
         pb.clone()
     };
     emit_playback(app, state);
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    match tokio::time::timeout(
+        Duration::from_secs(6),
+        state.yt.resolve_audio_stream(
+            &track.id,
+            settings.preferred_audio_quality,
+            settings.sponsorblock_enabled,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(resolved)) => {
+            tracing::info!(
+                video_id = %track.id,
+                codec = %resolved.codec,
+                format = %resolved.format,
+                host = %resolved.source_host,
+                "resolved direct mobile stream"
+            );
+            if state.proxy.probe_stream_url(&resolved.stream_url).await {
+                let still_active = state
+                    .playback
+                    .lock()
+                    .expect("playback mutex poisoned")
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.id.as_str())
+                    == Some(track.id.as_str());
+                if !still_active {
+                    return Ok(PlaybackDispatch {
+                        state: state
+                            .playback
+                            .lock()
+                            .expect("playback mutex poisoned")
+                            .clone(),
+                        needs_sabr: false,
+                        proxy_base_url: state.proxy.base_url(),
+                        quality: settings.preferred_audio_quality,
+                    });
+                }
+
+                let proxy_url = state
+                    .proxy
+                    .register_target(StreamTarget {
+                        video_id: track.id.clone(),
+                        upstream_url: resolved.stream_url.clone(),
+                        format: resolved.format.clone(),
+                    })
+                    .await;
+
+                if !state.is_incognito() {
+                    let bg_cache = state.cache.clone();
+                    let bg_id = track.id.clone();
+                    let bg_fmt = resolved.format.clone();
+                    let bg_url = resolved.stream_url.clone();
+                    let bg_max_mb = settings.cache_max_mb;
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(err) = bg_cache
+                            .ensure_cached(&bg_id, &bg_fmt, &bg_url, bg_max_mb)
+                            .await
+                        {
+                            tracing::warn!(video_id = %bg_id, error = %err, "background cache failed");
+                        }
+                    });
+                }
+
+                let volume = state
+                    .playback
+                    .lock()
+                    .expect("playback mutex poisoned")
+                    .volume;
+                state.mobile_player.load_url(proxy_url.clone(), volume);
+
+                let stream_info = StreamInfo {
+                    video_id: track.id.clone(),
+                    codec: resolved.codec,
+                    bitrate_kbps: resolved.bitrate_kbps,
+                    sample_rate_hz: Some(44_100),
+                    source_host: resolved.source_host,
+                    proxy_url,
+                    cached: false,
+                    cache_path: None,
+                    sponsorblock_segments: resolved.sponsorblock_segments,
+                };
+                let started = finalize_started_playback(
+                    app,
+                    state,
+                    &track,
+                    None,
+                    stream_info,
+                    false,
+                );
+                return Ok(PlaybackDispatch {
+                    state: started,
+                    needs_sabr: false,
+                    proxy_base_url: state.proxy.base_url(),
+                    quality: settings.preferred_audio_quality,
+                });
+            }
+            tracing::warn!(video_id = %track.id, "direct stream probe failed, falling back to SABR");
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(video_id = %track.id, error = %err, "resolve_audio_stream failed, falling back to SABR");
+        }
+        Err(_) => {
+            tracing::warn!(video_id = %track.id, "resolve_audio_stream timed out, falling back to SABR");
+        }
+    }
 
     let proxy_base_url = state.proxy.base_url();
     if emit_sabr_event {
@@ -533,7 +687,27 @@ async fn commit_ingested_track(
             .clone());
     }
 
-    let Some(cached_path) = state.cache.find_cached(&track.id) else {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let audio_source = if let Some((_ext, bytes)) = state.proxy.take_ephemeral(&track.id).await {
+        Some(PlaybackAudioSource::EphemeralBytes(bytes.to_vec()))
+    } else {
+        state
+            .cache
+            .find_cached(&track.id)
+            .map(PlaybackAudioSource::CachedFile)
+    };
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let audio_source = if state.proxy.has_ephemeral(&track.id).await {
+        Some(PlaybackAudioSource::EphemeralBytes(Vec::new()))
+    } else {
+        state
+            .cache
+            .find_cached(&track.id)
+            .map(PlaybackAudioSource::CachedFile)
+    };
+
+    let Some(audio_source) = audio_source else {
         let mut pb = state.playback.lock().expect("playback mutex poisoned");
         pb.status = PlaybackStatus::Error;
         pb.error = Some("Audio download did not reach local cache".to_string());
@@ -544,11 +718,11 @@ async fn commit_ingested_track(
     };
 
     let settings = state.db.load_settings().map_err(map_err)?;
-    match start_cached_playback(
+    match start_resolved_playback(
         &app,
         state.inner(),
         &track,
-        cached_path,
+        audio_source,
         codec,
         bitrate_kbps,
         source_host,
@@ -833,8 +1007,10 @@ async fn mobile_sync_audio(
         pb.clone()
     };
 
-    if let Some(track) = updated_track {
-        let _ = state.db.upsert_track(&track);
+    if !state.is_incognito() {
+        if let Some(track) = updated_track {
+            let _ = state.db.upsert_track(&track);
+        }
     }
     if should_emit {
         emit_playback(&app, state.inner());
@@ -933,10 +1109,28 @@ async fn import_library_json(state: State<'_, SharedState>, json: String) -> Res
 }
 
 #[tauri::command]
+async fn set_incognito_mode(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    enabled: bool,
+) -> Result<PlaybackState, String> {
+    state.incognito.store(enabled, Ordering::Relaxed);
+    state.proxy.set_incognito(enabled).await;
+    let snap = {
+        let mut pb = state.playback.lock().expect("playback mutex poisoned");
+        pb.incognito = enabled;
+        pb.clone()
+    };
+    emit_playback(&app, state.inner());
+    Ok(snap)
+}
+
+#[tauri::command]
 async fn fetch_lyrics(state: State<'_, SharedState>, track: Track) -> Result<LyricsResult, String> {
+    let persist = !state.is_incognito();
     state
         .lyrics
-        .fetch_for_track(Some(&state.db), &track)
+        .fetch_for_track_with_options(Some(&state.db), &track, persist)
         .await
         .map_err(map_err)
 }
@@ -1025,12 +1219,15 @@ async fn factory_reset_app(
         let mut q = state.queue.lock().expect("queue mutex poisoned");
         q.set_queue(Vec::new(), 0);
     }
+    state.incognito.store(false, Ordering::Relaxed);
+    state.proxy.set_incognito(false).await;
     let pb_snap = {
         let mut pb = state.playback.lock().expect("playback mutex poisoned");
         pb.status = PlaybackStatus::Stopped;
         pb.current_track = None;
         pb.position_secs = 0.0;
         pb.duration_secs = 0.0;
+        pb.incognito = false;
         pb.queue.clear();
         pb.queue_index = None;
         pb.stream_info = None;
@@ -1229,6 +1426,7 @@ pub fn run() {
                 proxy,
                 queue: Mutex::new(QueueManager::new()),
                 playback: Mutex::new(PlaybackState::default()),
+                incognito: AtomicBool::new(false),
                 sponsor_skipped: AtomicU64::new(0),
                 bg_req_seq: AtomicU64::new(0),
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1463,6 +1661,7 @@ pub fn run() {
             enqueue_track,
             remove_from_queue,
             get_playback_state,
+            set_incognito_mode,
             mobile_sync_audio,
             toggle_like,
             list_liked_tracks,

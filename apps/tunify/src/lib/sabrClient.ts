@@ -31,6 +31,22 @@ let activeAbort: AbortController | null = null;
 let prefetchAbort: AbortController | null = null;
 let prefetchingVideoId: string | null = null;
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 function createProxyFetch(proxyBaseUrl: string): typeof fetch {
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const rawUrl =
@@ -133,6 +149,12 @@ export async function downloadAndIngestSabrTrack(
   return runSabrIngest(proxyBaseUrl, videoId, quality, controller);
 }
 
+export function cancelSabrPrefetch(): void {
+  prefetchAbort?.abort();
+  prefetchAbort = null;
+  prefetchingVideoId = null;
+}
+
 export async function prefetchSabrTrack(
   proxyBaseUrl: string,
   videoId: string,
@@ -170,12 +192,12 @@ async function runSabrIngest(
   controller: AbortController,
 ): Promise<SabrIngestMetadata> {
 
-  let ctx = await warmSabrSession(proxyBaseUrl);
+  let ctx = await withTimeout(warmSabrSession(proxyBaseUrl), 15_000, "YouTube session init");
   // Refresh Innertube player session if older than 45 minutes.
   if (Date.now() - ctx.createdAt > 45 * 60 * 1000) {
     warmPromise = null;
     playerResponseCache.clear();
-    ctx = await warmSabrSession(proxyBaseUrl);
+    ctx = await withTimeout(warmSabrSession(proxyBaseUrl), 15_000, "YouTube session refresh");
   }
 
   const { innertube, proxyFetch } = ctx;
@@ -213,7 +235,7 @@ async function runSabrIngest(
     return response;
   };
 
-  const playerResponse = (await callPlayer()) as {
+  const playerResponse = (await withTimeout(callPlayer(), 12_000, "Player info request")) as {
     playability_status?: { status?: string; reason?: string };
     streaming_data?: {
       server_abr_streaming_url?: string;
@@ -305,9 +327,9 @@ async function runSabrIngest(
     },
   });
 
-  let lastSabrError: Error | null = null;
+  const sabrState: { lastError: Error | null } = { lastError: null };
   sabr.on("error", (err) => {
-    lastSabrError = err instanceof Error ? err : new Error(String(err));
+    sabrState.lastError = err instanceof Error ? err : new Error(String(err));
   });
 
   if (controller.signal.aborted) {
@@ -334,19 +356,33 @@ async function runSabrIngest(
       if (controller.signal.aborted) {
         throw new DOMException("Superseded by newer track", "AbortError");
       }
-      const { done, value } = await reader.read();
+      const { done, value } = await withTimeout(
+        reader.read(),
+        15_000,
+        sabrState.lastError ? `Audio stream error (${sabrState.lastError.message})` : "Audio stream download",
+      );
       if (done) break;
       const copy = new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
       chunks.push(copy);
       totalBytes += copy.byteLength;
     }
+  } catch (err) {
+    void sabr.abort();
+    if (
+      sabrState.lastError &&
+      totalBytes === 0 &&
+      !(err instanceof DOMException && err.name === "AbortError")
+    ) {
+      throw sabrState.lastError;
+    }
+    throw err;
   } finally {
     controller.signal.removeEventListener("abort", abortHandler);
     reader.releaseLock();
   }
 
   if (totalBytes === 0) {
-    throw lastSabrError ?? new Error("SABR download produced 0 audio bytes");
+    throw sabrState.lastError ?? new Error("SABR download produced 0 audio bytes");
   }
 
   const merged = new Uint8Array(totalBytes);

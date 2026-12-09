@@ -48,6 +48,15 @@ impl LyricsClient {
         db: Option<&Database>,
         track: &Track,
     ) -> Result<LyricsResult> {
+        self.fetch_for_track_with_options(db, track, true).await
+    }
+
+    pub async fn fetch_for_track_with_options(
+        &self,
+        db: Option<&Database>,
+        track: &Track,
+        persist_cache: bool,
+    ) -> Result<LyricsResult> {
         if let Some(db) = db {
             if let Some(cached) = db.get_cached_lyrics(&track.id)? {
                 return Ok(cached);
@@ -61,9 +70,11 @@ impl LyricsClient {
             result = self.query_search(track, artist).await?;
         }
 
-        if let Some(db) = db {
-            if result.source != LyricsSource::None {
-                let _ = db.save_cached_lyrics(&result);
+        if persist_cache {
+            if let Some(db) = db {
+                if result.source != LyricsSource::None {
+                    let _ = db.save_cached_lyrics(&result);
+                }
             }
         }
         Ok(result)

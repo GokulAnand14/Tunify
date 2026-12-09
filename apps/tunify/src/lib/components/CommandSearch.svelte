@@ -836,13 +836,17 @@
       padding: 12px 14px 16px;
     }
 
+    .finder-row {
+      padding: 8px 10px;
+    }
+
     .row-tools {
       opacity: 0.92;
     }
 
     .tool-btn {
-      width: 30px;
-      height: 30px;
+      width: 34px;
+      height: 34px;
     }
   }
 </style>

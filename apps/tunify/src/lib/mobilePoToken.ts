@@ -11,6 +11,22 @@ interface MinterState {
 
 let cachedMinterPromise: Promise<MinterState> | null = null;
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 function parseLooseJSON(looseJson: string): Record<string, unknown> {
   const sanitized = looseJson.replace(/\\x([0-9A-Fa-f]{2})/g, (_m, hex) =>
     String.fromCharCode(parseInt(hex, 16)),
@@ -44,19 +60,26 @@ async function proxyFetchText(
   },
   body?: string,
 ): Promise<string> {
-  const resp = await fetch(`${proxyBaseUrl}/yt-proxy`, {
-    method: "POST",
-    headers: {
-      "x-target-url": targetUrl,
-      "x-target-method": method,
-      "x-target-headers": JSON.stringify(headers),
-    },
-    body,
-  });
-  if (!resp.ok) {
-    throw new Error(`Proxy HTTP ${resp.status} for ${targetUrl}`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const resp = await fetch(`${proxyBaseUrl}/yt-proxy`, {
+      method: "POST",
+      headers: {
+        "x-target-url": targetUrl,
+        "x-target-method": method,
+        "x-target-headers": JSON.stringify(headers),
+      },
+      body,
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      throw new Error(`Proxy HTTP ${resp.status} for ${targetUrl}`);
+    }
+    return await resp.text();
+  } finally {
+    clearTimeout(timer);
   }
-  return resp.text();
 }
 
 async function initMobileMinter(proxyBaseUrl: string): Promise<MinterState> {
@@ -115,33 +138,41 @@ async function initMobileMinter(proxyBaseUrl: string): Promise<MinterState> {
   }
 
   type SnapFn = (cb: (resp: string) => void, args: unknown[]) => void;
-  const asyncSnapshotFn = await new Promise<SnapFn>((resolve, reject) => {
-    try {
-      vm.a!(
-        bgChallenge.program,
-        (asyncSnap: SnapFn) => resolve(asyncSnap),
-        true,
-        undefined,
-        () => {},
-        [[], []],
-        undefined,
-        false,
-        [() => {}, () => {}, () => {}, () => {}, () => {}],
-      );
-    } catch (err) {
-      reject(new Error(`BotGuard vm.a failed: ${String(err)}`));
-    }
-  });
+  const asyncSnapshotFn = await withTimeout(
+    new Promise<SnapFn>((resolve, reject) => {
+      try {
+        vm.a!(
+          bgChallenge.program,
+          (asyncSnap: SnapFn) => resolve(asyncSnap),
+          true,
+          undefined,
+          () => {},
+          [[], []],
+          undefined,
+          false,
+          [() => {}, () => {}, () => {}, () => {}, () => {}],
+        );
+      } catch (err) {
+        reject(new Error(`BotGuard vm.a failed: ${String(err)}`));
+      }
+    }),
+    10_000,
+    "BotGuard VM init",
+  );
 
   const webPoSignalOutput: ((integrity: Uint8Array) => Promise<(id: Uint8Array) => Promise<Uint8Array>>)[] = [];
-  const bgResponse = await new Promise<string>((resolve) => {
-    asyncSnapshotFn((resp: string) => resolve(resp), [
-      undefined,
-      undefined,
-      webPoSignalOutput,
-      undefined,
-    ]);
-  });
+  const bgResponse = await withTimeout(
+    new Promise<string>((resolve) => {
+      asyncSnapshotFn((resp: string) => resolve(resp), [
+        undefined,
+        undefined,
+        webPoSignalOutput,
+        undefined,
+      ]);
+    }),
+    10_000,
+    "BotGuard snapshot",
+  );
 
   const itText = await proxyFetchText(
     proxyBaseUrl,
@@ -160,7 +191,11 @@ async function initMobileMinter(proxyBaseUrl: string): Promise<MinterState> {
     throw new Error("Mobile WebPO integrity token rejected");
   }
 
-  const mintCallback = await getMinter(base64ToU8(itJson[0]));
+  const mintCallback = await withTimeout(
+    getMinter(base64ToU8(itJson[0])),
+    8_000,
+    "WebPO minter setup",
+  );
   if (typeof mintCallback !== "function") {
     throw new Error("Mobile WebPO minter callback invalid");
   }
@@ -188,7 +223,11 @@ export async function mintMobilePoToken(
   }
 
   try {
-    return await ctx.mintCallback(new TextEncoder().encode(videoId));
+    return await withTimeout(
+      ctx.mintCallback(new TextEncoder().encode(videoId)),
+      8_000,
+      "WebPO token mint",
+    );
   } catch (err) {
     cachedMinterPromise = null;
     throw err;

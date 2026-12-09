@@ -51,6 +51,7 @@ export interface PlaybackState {
   volume: number;
   repeat: RepeatMode;
   shuffle: boolean;
+  incognito: boolean;
   queue: Track[];
   queue_index?: number;
   error?: string;

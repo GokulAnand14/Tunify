@@ -1,3 +1,4 @@
+import { addPluginListener, invoke, type PluginListener } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { AudioLevel, PlaybackState } from "@tunify/shared-types";
 import { tunifyApi } from "./api";
@@ -15,6 +16,18 @@ export interface MobileAudioController {
   destroy: () => void;
 }
 
+interface NativeAudioState {
+  status: "idle" | "loading" | "playing" | "ended" | "error";
+  currentTime: number;
+  duration: number;
+  isPlaying: boolean;
+  buffering: boolean;
+  rate: number;
+  error?: string;
+}
+
+const NATIVE_PLUGIN = "native-audio";
+
 export function createMobileAudioController(options: {
   onPlaybackSync: (next: PlaybackState) => void;
   onAudioLevel: (lvl: AudioLevel) => void;
@@ -22,103 +35,164 @@ export function createMobileAudioController(options: {
   onPrevious: () => void;
   onSeek: (secs: number) => void;
   onTogglePlayPause: () => void;
+  onError?: (trackId: string, message: string) => void;
 }): MobileAudioController {
-  const audio = new Audio();
-  audio.preload = "auto";
-  audio.crossOrigin = "anonymous";
-
-  let audioCtx: AudioContext | null = null;
-  let analyser: AnalyserNode | null = null;
-  let freqData: Uint8Array<ArrayBuffer> | null = null;
-  let rafId: number | null = null;
-  let unlisten: UnlistenFn | null = null;
+  let destroyed = false;
+  let useNative = false;
+  let nativePluginListener: PluginListener | null = null;
+  let unlistenDirective: UnlistenFn | null = null;
   let lastSyncMs = 0;
-  let endedSentForSrc = "";
+  let lastSyncedDuration = 0;
+  let loadSeq = 0;
+  let activeLoadSeq = 0;
+  let sawActiveForLoad = false;
+  let endedSentForSeq = 0;
+  let errorSentForSeq = 0;
+  let currentTrackId = "";
+  let currentMeta = {
+    title: "Tunify",
+    artist: "",
+    artworkUrl: undefined as string | undefined,
+  };
+  let pulseTimer: ReturnType<typeof setInterval> | null = null;
+  let pulsePhase = 0;
 
-  function ensureAnalyser() {
-    if (analyser || typeof AudioContext === "undefined") return;
-    try {
-      const ctx = new AudioContext();
-      const source = ctx.createMediaElementSource(audio);
-      const node = ctx.createAnalyser();
-      node.fftSize = 128;
-      source.connect(node);
-      node.connect(ctx.destination);
-      audioCtx = ctx;
-      analyser = node;
-      freqData = new Uint8Array(new ArrayBuffer(node.frequencyBinCount));
-    } catch {
-      // Fallback gracefully if Web Audio is unavailable on device WebView.
-    }
-  }
+  // Fallback HTMLAudioElement used only if native-audio plugin is unavailable.
+  const fallbackAudio = new Audio();
+  fallbackAudio.preload = "auto";
+  let fallbackEndedSrc = "";
 
-  function startMeter() {
-    if (rafId !== null || !analyser || !freqData) return;
-    const step = () => {
-      if (!analyser || !freqData || audio.paused) {
-        rafId = null;
-        options.onAudioLevel({ level: 0, bass: 0, peak: 0 });
-        return;
-      }
-      analyser.getByteFrequencyData(freqData);
-      let sum = 0;
-      let bassSum = 0;
-      let peak = 0;
-      const bassBins = Math.min(8, freqData.length);
-      for (let i = 0; i < freqData.length; i++) {
-        const norm = freqData[i] / 255;
-        sum += norm;
-        if (i < bassBins) bassSum += norm;
-        if (norm > peak) peak = norm;
-      }
+  function startPulse() {
+    if (pulseTimer !== null) return;
+    pulseTimer = setInterval(() => {
+      pulsePhase += 0.32;
+      const wave = 0.5 + 0.5 * Math.sin(pulsePhase);
+      const sub = 0.5 + 0.5 * Math.sin(pulsePhase * 1.9 + 0.8);
       options.onAudioLevel({
-        level: Math.min(1, (sum / freqData.length) * 1.8),
-        bass: Math.min(1, (bassSum / Math.max(1, bassBins)) * 1.4),
-        peak,
+        level: 0.24 + wave * 0.22,
+        bass: 0.22 + sub * 0.34,
+        peak: 0.28 + wave * 0.26,
       });
-      rafId = requestAnimationFrame(step);
-    };
-    rafId = requestAnimationFrame(step);
+    }, 66);
   }
 
-  function pushSync(ended: boolean) {
-    const pos = Number.isFinite(audio.currentTime) ? audio.currentTime : undefined;
-    const dur =
-      Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : undefined;
+  function stopPulse() {
+    if (pulseTimer !== null) {
+      clearInterval(pulseTimer);
+      pulseTimer = null;
+    }
+    options.onAudioLevel({ level: 0, bass: 0, peak: 0 });
+  }
+
+  function pushSync(pos?: number, dur?: number) {
     void tunifyApi
-      .mobileSyncAudio(pos, dur, ended)
+      .mobileSyncAudio(pos, dur, false)
       .then((next) => {
-        options.onPlaybackSync(next);
+        if (!destroyed) options.onPlaybackSync(next);
       })
       .catch(() => {});
   }
 
-  audio.addEventListener("loadedmetadata", () => {
-    pushSync(false);
+  function handleNativeState(state: NativeAudioState) {
+    if (destroyed) return;
+
+    if (state.isPlaying || state.buffering || state.status === "playing" || state.status === "loading") {
+      sawActiveForLoad = true;
+    }
+
+    if (state.isPlaying) {
+      startPulse();
+    } else {
+      stopPulse();
+    }
+
+    const pos = Number.isFinite(state.currentTime) && state.currentTime >= 0 ? state.currentTime : undefined;
+    const dur = Number.isFinite(state.duration) && state.duration > 0 ? state.duration : undefined;
+    const now = performance.now();
+    const durChanged = dur !== undefined && Math.abs(dur - lastSyncedDuration) > 1;
+    if (durChanged || (state.isPlaying && now - lastSyncMs >= 1000)) {
+      lastSyncMs = now;
+      if (dur !== undefined) lastSyncedDuration = dur;
+      pushSync(pos, dur);
+    }
+
+    if (state.status === "ended" && sawActiveForLoad && activeLoadSeq > 0 && endedSentForSeq !== activeLoadSeq) {
+      endedSentForSeq = activeLoadSeq;
+      stopPulse();
+      options.onEndedNext();
+    }
+
+    if (state.status === "error" && state.error && activeLoadSeq > 0 && errorSentForSeq !== activeLoadSeq) {
+      errorSentForSeq = activeLoadSeq;
+      stopPulse();
+      if (currentTrackId) {
+        options.onError?.(currentTrackId, state.error);
+      }
+    }
+  }
+
+  const nativeReadyPromise: Promise<boolean> = (async () => {
+    try {
+      await invoke(`plugin:${NATIVE_PLUGIN}|initialize`);
+      if (destroyed) return false;
+      nativePluginListener = await addPluginListener<NativeAudioState>(
+        NATIVE_PLUGIN,
+        "native_audio_state",
+        handleNativeState,
+      );
+      useNative = true;
+      return true;
+    } catch {
+      useNative = false;
+      return false;
+    }
+  })();
+
+  // Fallback <audio> listeners when native plugin isn't present.
+  fallbackAudio.addEventListener("loadedmetadata", () => {
+    if (useNative) return;
+    const pos = Number.isFinite(fallbackAudio.currentTime) ? fallbackAudio.currentTime : undefined;
+    const dur = Number.isFinite(fallbackAudio.duration) && fallbackAudio.duration > 0 ? fallbackAudio.duration : undefined;
+    pushSync(pos, dur);
   });
 
-  audio.addEventListener("timeupdate", () => {
+  fallbackAudio.addEventListener("timeupdate", () => {
+    if (useNative) return;
     const now = performance.now();
     if (now - lastSyncMs >= 1000) {
       lastSyncMs = now;
-      pushSync(false);
+      const pos = Number.isFinite(fallbackAudio.currentTime) ? fallbackAudio.currentTime : undefined;
+      const dur = Number.isFinite(fallbackAudio.duration) && fallbackAudio.duration > 0 ? fallbackAudio.duration : undefined;
+      pushSync(pos, dur);
     }
   });
 
-  audio.addEventListener("play", () => {
-    void audioCtx?.resume();
-    startMeter();
+  fallbackAudio.addEventListener("play", () => {
+    if (!useNative) startPulse();
   });
 
-  audio.addEventListener("pause", () => {
-    options.onAudioLevel({ level: 0, bass: 0, peak: 0 });
+  fallbackAudio.addEventListener("pause", () => {
+    if (!useNative) stopPulse();
   });
 
-  audio.addEventListener("ended", () => {
-    if (endedSentForSrc === audio.src) return;
-    endedSentForSrc = audio.src;
-    options.onAudioLevel({ level: 0, bass: 0, peak: 0 });
+  fallbackAudio.addEventListener("ended", () => {
+    if (useNative || fallbackEndedSrc === fallbackAudio.src) return;
+    fallbackEndedSrc = fallbackAudio.src;
+    stopPulse();
     options.onEndedNext();
+  });
+
+  fallbackAudio.addEventListener("error", () => {
+    if (useNative || !fallbackAudio.getAttribute("src")) return;
+    stopPulse();
+    const code = fallbackAudio.error?.code;
+    const msg =
+      code === 4
+        ? "Audio format or stream source is not supported on this device"
+        : code === 2
+          ? "Network error while streaming audio"
+          : fallbackAudio.error?.message || "Failed to play audio stream";
+    if (currentTrackId) options.onError?.(currentTrackId, msg);
   });
 
   if (typeof navigator !== "undefined" && "mediaSession" in navigator) {
@@ -135,40 +209,92 @@ export function createMobileAudioController(options: {
     }
   }
 
-  void listen<MobileAudioDirective>("tunify://mobile-audio", (event) => {
-    const d = event.payload;
-    if (!d) return;
-    if (d.action === "load" && d.url) {
-      endedSentForSrc = "";
-      ensureAnalyser();
-      audio.src = d.url;
-      if (typeof d.volume === "number") {
-        audio.volume = Math.max(0, Math.min(1, d.volume));
+  async function runDirective(d: MobileAudioDirective) {
+    const nativeAvailable = await nativeReadyPromise;
+    if (destroyed) return;
+
+    if (nativeAvailable) {
+      try {
+        if (d.action === "load" && d.url) {
+          const seq = ++loadSeq;
+          activeLoadSeq = seq;
+          sawActiveForLoad = false;
+          lastSyncedDuration = 0;
+          await invoke(`plugin:${NATIVE_PLUGIN}|set_source`, {
+            src: d.url,
+            title: currentMeta.title,
+            artist: currentMeta.artist || undefined,
+            artworkUrl: currentMeta.artworkUrl,
+          });
+          if (destroyed || seq !== loadSeq) return;
+          await invoke(`plugin:${NATIVE_PLUGIN}|play`);
+        } else if (d.action === "play") {
+          await invoke(`plugin:${NATIVE_PLUGIN}|play`);
+        } else if (d.action === "pause" || d.action === "stop") {
+          stopPulse();
+          await invoke(`plugin:${NATIVE_PLUGIN}|pause`);
+        } else if (d.action === "seek" && typeof d.position_secs === "number") {
+          await invoke(`plugin:${NATIVE_PLUGIN}|seek_to`, {
+            position: Math.max(0, d.position_secs),
+          });
+        }
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (currentTrackId) options.onError?.(currentTrackId, msg);
+        return;
       }
-      void audioCtx?.resume();
-      void audio.play().catch(() => {});
-    } else if (d.action === "play") {
-      void audioCtx?.resume();
-      void audio.play().catch(() => {});
-    } else if (d.action === "pause") {
-      audio.pause();
-    } else if (d.action === "stop") {
-      audio.pause();
-      audio.removeAttribute("src");
-      audio.load();
-    } else if (d.action === "seek" && typeof d.position_secs === "number") {
-      audio.currentTime = Math.max(0, d.position_secs);
-    } else if (d.action === "volume" && typeof d.volume === "number") {
-      audio.volume = Math.max(0, Math.min(1, d.volume));
     }
+
+    if (d.action === "load" && d.url) {
+      fallbackEndedSrc = "";
+      fallbackAudio.src = d.url;
+      fallbackAudio.load();
+      if (typeof d.volume === "number") {
+        fallbackAudio.volume = Math.max(0, Math.min(1, d.volume));
+      }
+      void fallbackAudio.play().catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (currentTrackId) options.onError?.(currentTrackId, msg);
+      });
+    } else if (d.action === "play") {
+      void fallbackAudio.play().catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (currentTrackId) options.onError?.(currentTrackId, msg);
+      });
+    } else if (d.action === "pause") {
+      fallbackAudio.pause();
+    } else if (d.action === "stop") {
+      fallbackAudio.pause();
+      fallbackAudio.removeAttribute("src");
+      fallbackAudio.load();
+    } else if (d.action === "seek" && typeof d.position_secs === "number") {
+      fallbackAudio.currentTime = Math.max(0, d.position_secs);
+    } else if (d.action === "volume" && typeof d.volume === "number") {
+      fallbackAudio.volume = Math.max(0, Math.min(1, d.volume));
+    }
+  }
+
+  void listen<MobileAudioDirective>("tunify://mobile-audio", (event) => {
+    if (event.payload) void runDirective(event.payload);
   }).then((fn) => {
-    unlisten = fn;
+    unlistenDirective = fn;
   });
 
   return {
     syncMetadata(state: PlaybackState) {
-      if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
       const track = state.current_track;
+      currentTrackId = track?.id ?? "";
+      if (track) {
+        currentMeta = {
+          title: track.title,
+          artist: formatArtists(track.artists),
+          artworkUrl: track.thumbnail_url ?? undefined,
+        };
+      }
+      if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
       if (!track) {
         navigator.mediaSession.metadata = null;
         return;
@@ -191,11 +317,15 @@ export function createMobileAudioController(options: {
             : "none";
     },
     destroy() {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      unlisten?.();
-      audio.pause();
-      audio.removeAttribute("src");
-      void audioCtx?.close();
+      destroyed = true;
+      stopPulse();
+      unlistenDirective?.();
+      void nativePluginListener?.unregister();
+      if (useNative) {
+        void invoke(`plugin:${NATIVE_PLUGIN}|pause`).catch(() => {});
+      }
+      fallbackAudio.pause();
+      fallbackAudio.removeAttribute("src");
     },
   };
 }

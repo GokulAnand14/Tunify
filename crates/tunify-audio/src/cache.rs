@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -19,6 +20,7 @@ use tokio::sync::{RwLock, oneshot, watch};
 use url::Url;
 
 const MAX_INGEST_BYTES: usize = 64 * 1024 * 1024;
+const STREAM_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, Error)]
 pub enum CacheError {
@@ -55,7 +57,8 @@ impl AudioCache {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
         let http = Client::builder()
-            .user_agent("Tunify/0.1")
+            .user_agent(STREAM_USER_AGENT)
+            .connect_timeout(Duration::from_secs(8))
             .build()
             .expect("reqwest client build failed");
         Ok(Self { dir, http })
@@ -255,7 +258,10 @@ pub fn is_allowed_yt_proxy_url(raw_url: &str) -> bool {
 struct ProxyState {
     cache: AudioCache,
     targets: Arc<RwLock<HashMap<String, StreamTarget>>>,
+    ephemeral: Arc<RwLock<HashMap<String, (String, Bytes)>>>,
+    incognito: Arc<AtomicBool>,
     http: Client,
+    stream_http: Client,
     max_cache_mb: Arc<RwLock<u64>>,
     bg_ready_tx: watch::Sender<Option<std::result::Result<(), String>>>,
     bg_pending: Arc<Mutex<HashMap<String, oneshot::Sender<std::result::Result<String, String>>>>>,
@@ -264,7 +270,10 @@ struct ProxyState {
 #[derive(Clone)]
 pub struct LocalProxyServer {
     addr: SocketAddr,
+    http: Client,
     targets: Arc<RwLock<HashMap<String, StreamTarget>>>,
+    ephemeral: Arc<RwLock<HashMap<String, (String, Bytes)>>>,
+    incognito: Arc<AtomicBool>,
     max_cache_mb: Arc<RwLock<u64>>,
     bg_ready_tx: watch::Sender<Option<std::result::Result<(), String>>>,
     bg_ready_rx: watch::Receiver<Option<std::result::Result<(), String>>>,
@@ -274,23 +283,39 @@ pub struct LocalProxyServer {
 impl LocalProxyServer {
     pub async fn start(cache: AudioCache) -> Result<Self> {
         let targets = Arc::new(RwLock::new(HashMap::new()));
+        let ephemeral = Arc::new(RwLock::new(HashMap::new()));
+        let incognito = Arc::new(AtomicBool::new(false));
         let max_cache_mb = Arc::new(RwLock::new(1024));
         let (bg_ready_tx, bg_ready_rx) = watch::channel(None);
         let bg_pending = Arc::new(Mutex::new(HashMap::new()));
+        let http = Client::builder()
+            .user_agent(STREAM_USER_AGENT)
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(25))
+            .build()
+            .expect("reqwest client build failed");
+        let stream_http = Client::builder()
+            .user_agent(STREAM_USER_AGENT)
+            .connect_timeout(Duration::from_secs(8))
+            .build()
+            .expect("reqwest stream client build failed");
         let state = ProxyState {
             cache,
             targets: targets.clone(),
-            http: Client::builder()
-                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                .build()
-                .expect("reqwest client build failed"),
+            ephemeral: ephemeral.clone(),
+            incognito: incognito.clone(),
+            http: http.clone(),
+            stream_http,
             max_cache_mb: max_cache_mb.clone(),
             bg_ready_tx: bg_ready_tx.clone(),
             bg_pending: bg_pending.clone(),
         };
 
         let app = Router::new()
-            .route("/stream/{video_id}", get(handle_stream))
+            .route(
+                "/stream/{video_id}",
+                get(handle_stream).options(handle_cors_preflight),
+            )
             .route(
                 "/cached/{video_id}",
                 get(handle_check_cached).options(handle_cors_preflight),
@@ -326,12 +351,38 @@ impl LocalProxyServer {
 
         Ok(Self {
             addr,
+            http,
             targets,
+            ephemeral,
+            incognito,
             max_cache_mb,
             bg_ready_tx,
             bg_ready_rx,
             bg_pending,
         })
+    }
+
+    pub async fn set_incognito(&self, enabled: bool) {
+        self.incognito.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.ephemeral.write().await.clear();
+        }
+    }
+
+    pub fn is_incognito(&self) -> bool {
+        self.incognito.load(Ordering::Relaxed)
+    }
+
+    pub async fn take_ephemeral(&self, video_id: &str) -> Option<(String, Bytes)> {
+        self.ephemeral.write().await.remove(video_id)
+    }
+
+    pub async fn has_ephemeral(&self, video_id: &str) -> bool {
+        self.ephemeral.read().await.contains_key(video_id)
+    }
+
+    pub async fn clear_ephemeral(&self) {
+        self.ephemeral.write().await.clear();
     }
 
     pub fn reset_bg_ready(&self) {
@@ -396,6 +447,37 @@ impl LocalProxyServer {
             .await
             .insert(target.video_id.clone(), target);
         url
+    }
+
+    /// Probes the upstream URL with a short 1 KiB range request to verify it is a playable
+    /// direct audio stream before handing `/stream/{id}` to the mobile audio player.
+    pub async fn probe_stream_url(&self, url: &str) -> bool {
+        let resp = match self
+            .http
+            .get(url)
+            .header(reqwest::header::RANGE, "bytes=0-1023")
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(error = %err, "stream probe request failed");
+                return false;
+            }
+        };
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ok = status.is_success() && !ct.contains("text/") && !ct.contains("mpegurl");
+        if !ok {
+            tracing::warn!(status = status.as_u16(), content_type = %ct, "stream probe rejected");
+        }
+        ok
     }
 }
 
@@ -505,6 +587,18 @@ async fn handle_ingest(
         return with_cors_headers((StatusCode::BAD_REQUEST, "invalid video id").into_response());
     }
     let ext = params.get("ext").map(String::as_str).unwrap_or("m4a");
+    if state.incognito.load(Ordering::Relaxed) {
+        if body.is_empty() {
+            return with_cors_headers(
+                (StatusCode::BAD_REQUEST, "cannot ingest empty audio payload").into_response(),
+            );
+        }
+        tracing::info!(video_id = %video_id, ext = %ext, bytes = body.len(), "ephemeral incognito ingest");
+        let mut guard = state.ephemeral.write().await;
+        guard.clear();
+        guard.insert(video_id, (ext.to_string(), body));
+        return with_cors_headers((StatusCode::OK, "ephemeral").into_response());
+    }
     let max_mb = *state.max_cache_mb.read().await;
     tracing::info!(video_id = %video_id, ext = %ext, bytes = body.len(), "cache ingest");
     match state.cache.store_bytes(&video_id, ext, &body, max_mb).await {
@@ -615,6 +709,10 @@ async fn handle_stream(
         return with_cors_headers((StatusCode::BAD_REQUEST, "invalid video id").into_response());
     }
 
+    if let Some((ext, bytes)) = state.ephemeral.read().await.get(&video_id).cloned() {
+        return with_cors_headers(serve_ephemeral_bytes(&bytes, &ext, &headers));
+    }
+
     if let Some(cached_path) = state.cache.find_cached(&video_id) {
         return with_cors_headers(serve_cached_file(&cached_path, &headers).await);
     }
@@ -624,19 +722,29 @@ async fn handle_stream(
         return with_cors_headers((StatusCode::NOT_FOUND, "stream not registered").into_response());
     };
 
-    let mut req = state.http.get(&target.upstream_url);
+    let mut req = state.stream_http.get(&target.upstream_url);
     if let Some(range) = headers.get(header::RANGE) {
         req = req.header(header::RANGE, range);
     }
 
-    let Ok(upstream) = req.send().await else {
-        return with_cors_headers(
-            (StatusCode::BAD_GATEWAY, "upstream fetch failed").into_response(),
-        );
+    let upstream = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(video_id = %video_id, error = %err, "upstream stream fetch failed");
+            return with_cors_headers(
+                (StatusCode::BAD_GATEWAY, "upstream fetch failed").into_response(),
+            );
+        }
     };
 
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let ct = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown");
+    tracing::info!(video_id = %video_id, status = status.as_u16(), content_type = %ct, "proxying stream");
     let mut builder = Response::builder().status(status);
 
     for name in [
@@ -657,49 +765,53 @@ async fn handle_stream(
     with_cors_headers(resp)
 }
 
-async fn serve_cached_file(path: &Path, headers: &HeaderMap) -> Response {
-    let Ok(mut file) = File::open(path).await else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "cache open failed").into_response();
-    };
-    let Ok(meta) = file.metadata().await else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "cache metadata failed").into_response();
-    };
-    let total_len = meta.len();
-    let content_type = match path.extension().and_then(|e| e.to_str()) {
+fn content_type_for_ext(ext: Option<&str>) -> &'static str {
+    match ext {
         Some("webm") => "audio/webm",
         Some("ogg") => "audio/ogg",
         Some("mp3") => "audio/mpeg",
         Some("flac") => "audio/flac",
         _ => "audio/mp4",
-    };
+    }
+}
 
-    let (start, end, partial) =
-        if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-            match parse_byte_range(range_hdr, total_len) {
-                Some((s, e)) => (s, e, true),
-                None => {
-                    return (
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                        [(header::CONTENT_RANGE, format!("bytes */{total_len}"))],
-                    )
-                        .into_response();
-                }
-            }
-        } else {
-            (0, total_len.saturating_sub(1), false)
-        };
+enum RangeOutcome {
+    Ok {
+        start: u64,
+        end: u64,
+        partial: bool,
+    },
+    NotSatisfiable,
+}
 
+fn resolve_byte_range(headers: &HeaderMap, total_len: u64) -> RangeOutcome {
+    if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        match parse_byte_range(range_hdr, total_len) {
+            Some((start, end)) => RangeOutcome::Ok {
+                start,
+                end,
+                partial: true,
+            },
+            None => RangeOutcome::NotSatisfiable,
+        }
+    } else {
+        RangeOutcome::Ok {
+            start: 0,
+            end: total_len.saturating_sub(1),
+            partial: false,
+        }
+    }
+}
+
+fn build_byte_response(
+    body: Body,
+    total_len: u64,
+    start: u64,
+    end: u64,
+    partial: bool,
+    content_type: &'static str,
+) -> Response {
     let len = if total_len == 0 { 0 } else { end - start + 1 };
-
-    if file.seek(SeekFrom::Start(start)).await.is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "seek failed").into_response();
-    }
-
-    let mut buf = vec![0u8; len as usize];
-    if file.read_exact(&mut buf).await.is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response();
-    }
-
     let mut resp = Response::builder()
         .status(if partial {
             StatusCode::PARTIAL_CONTENT
@@ -717,8 +829,64 @@ async fn serve_cached_file(path: &Path, headers: &HeaderMap) -> Response {
         );
     }
 
-    resp.body(Body::from(buf))
+    resp.body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn serve_ephemeral_bytes(data: &Bytes, ext: &str, headers: &HeaderMap) -> Response {
+    let total_len = data.len() as u64;
+    let content_type = content_type_for_ext(Some(ext));
+    let (start, end, partial) = match resolve_byte_range(headers, total_len) {
+        RangeOutcome::Ok { start, end, partial } => (start, end, partial),
+        RangeOutcome::NotSatisfiable => {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{total_len}"))],
+            )
+                .into_response();
+        }
+    };
+    let slice = if total_len == 0 {
+        Bytes::new()
+    } else {
+        data.slice(start as usize..=end as usize)
+    };
+    build_byte_response(Body::from(slice), total_len, start, end, partial, content_type)
+}
+
+async fn serve_cached_file(path: &Path, headers: &HeaderMap) -> Response {
+    let Ok(mut file) = File::open(path).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "cache open failed").into_response();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "cache metadata failed").into_response();
+    };
+    let total_len = meta.len();
+    let content_type = content_type_for_ext(path.extension().and_then(|e| e.to_str()));
+
+    let (start, end, partial) = match resolve_byte_range(headers, total_len) {
+        RangeOutcome::Ok { start, end, partial } => (start, end, partial),
+        RangeOutcome::NotSatisfiable => {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{total_len}"))],
+            )
+                .into_response();
+        }
+    };
+
+    let len = if total_len == 0 { 0 } else { end - start + 1 };
+
+    if file.seek(SeekFrom::Start(start)).await.is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "seek failed").into_response();
+    }
+
+    let mut buf = vec![0u8; len as usize];
+    if file.read_exact(&mut buf).await.is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response();
+    }
+
+    build_byte_response(Body::from(buf), total_len, start, end, partial, content_type)
 }
 
 fn parse_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
@@ -772,5 +940,72 @@ mod tests {
         ));
         assert!(!is_allowed_yt_proxy_url("http://127.0.0.1:8080/admin"));
         assert!(!is_allowed_yt_proxy_url("https://evil.example.com/steal"));
+    }
+
+    #[tokio::test]
+    async fn incognito_ingest_stays_in_memory_and_clears_on_disable() {
+        let dir = std::env::temp_dir().join(format!(
+            "tunify_incognito_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = AudioCache::new(&dir).unwrap();
+        let proxy = LocalProxyServer::start(cache.clone()).await.unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+
+        proxy.set_incognito(true).await;
+        assert!(proxy.is_incognito());
+
+        let payload = b"0123456789abcdef".to_vec();
+        let ingest = client
+            .post(format!("{}/ingest/incog123?ext=webm", proxy.base_url()))
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        let ingest_status = ingest.status();
+        let ingest_body = ingest.text().await.unwrap_or_default();
+        assert_eq!(ingest_status, StatusCode::OK, "ingest failed: {ingest_body}");
+        assert!(cache.find_cached("incog123").is_none());
+        assert_eq!(cache.stats(), (0, 0));
+
+        let full = client
+            .get(format!("{}/stream/incog123", proxy.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+        let ranged = client
+            .get(format!("{}/stream/incog123", proxy.base_url()))
+            .header(reqwest::header::RANGE, "bytes=2-5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(ranged.bytes().await.unwrap().as_ref(), b"2345");
+
+        proxy.set_incognito(false).await;
+        assert!(!proxy.is_incognito());
+        assert!(!proxy.has_ephemeral("incog123").await);
+
+        let after_disable = client
+            .get(format!("{}/stream/incog123", proxy.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_disable.status(), StatusCode::NOT_FOUND);
+
+        let normal_ingest = client
+            .post(format!("{}/ingest/normal123?ext=m4a", proxy.base_url()))
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(normal_ingest.status(), StatusCode::OK);
+        assert!(cache.find_cached("normal123").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

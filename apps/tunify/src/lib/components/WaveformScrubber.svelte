@@ -220,4 +220,23 @@
     pointer-events: none;
     white-space: nowrap;
   }
+
+  @media (hover: none), (max-width: 900px) {
+    .wave-wrap {
+      gap: 8px;
+    }
+
+    .time {
+      font-size: 10.5px;
+      min-width: 32px;
+    }
+
+    .bars-track {
+      height: 22px;
+    }
+
+    .hover-tip {
+      bottom: 28px;
+    }
+  }
 </style>

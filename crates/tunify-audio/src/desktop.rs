@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -31,9 +32,14 @@ pub enum EngineEvent {
     Error(String),
 }
 
+enum AudioInput {
+    File(PathBuf),
+    Memory(Vec<u8>),
+}
+
 enum Command {
     Load {
-        path: PathBuf,
+        input: AudioInput,
         volume: f32,
         loudness_db: Option<f32>,
         reply: Sender<Result<Option<f64>>>,
@@ -276,10 +282,28 @@ impl DesktopPlayer {
         volume: f32,
         loudness_db: Option<f32>,
     ) -> Result<Option<f64>> {
+        self.load_input(AudioInput::File(path), volume, loudness_db)
+    }
+
+    pub fn load_and_play_bytes(
+        &self,
+        bytes: Vec<u8>,
+        volume: f32,
+        loudness_db: Option<f32>,
+    ) -> Result<Option<f64>> {
+        self.load_input(AudioInput::Memory(bytes), volume, loudness_db)
+    }
+
+    fn load_input(
+        &self,
+        input: AudioInput,
+        volume: f32,
+        loudness_db: Option<f32>,
+    ) -> Result<Option<f64>> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(Command::Load {
-                path,
+                input,
                 volume,
                 loudness_db,
                 reply: reply_tx,
@@ -338,6 +362,37 @@ pub fn loudness_gain_factor(loudness_db: Option<f32>) -> f32 {
     }
 }
 
+fn append_decoded<S>(
+    p: &Player,
+    decoder: S,
+    volume: f32,
+    loudness_db: Option<f32>,
+    pos: &Arc<Mutex<SharedPosition>>,
+    meter: &Arc<AudioMeterState>,
+) -> Option<f64>
+where
+    S: Source<Item = Sample> + Send + 'static,
+{
+    let decoded_secs = decoder.total_duration().map(|d| d.as_secs_f64());
+    let gain = loudness_gain_factor(loudness_db);
+    let clamped_vol = volume.clamp(0.0, 1.0);
+    let effective_vol = (clamped_vol * gain).clamp(0.0, 1.5);
+    p.set_volume(effective_vol);
+    p.append(AudioMeterSource::new(decoder, meter.clone()));
+    p.play();
+    meter.muted.store(clamped_vol <= 0.001, Ordering::Relaxed);
+    meter.active.store(true, Ordering::Relaxed);
+    {
+        let mut st = pos.lock().expect("position mutex poisoned");
+        st.secs = 0.0;
+        st.playing = true;
+        st.last_tick = Some(Instant::now());
+        st.loudness_gain = gain;
+        st.user_volume = clamped_vol;
+    }
+    decoded_secs
+}
+
 fn audio_thread_loop(
     rx: mpsc::Receiver<Command>,
     pos: Arc<Mutex<SharedPosition>>,
@@ -352,7 +407,7 @@ fn audio_thread_loop(
         match rx.recv_timeout(Duration::from_millis(120)) {
             Ok(cmd) => match cmd {
                 Command::Load {
-                    path,
+                    input,
                     volume,
                     loudness_db,
                     reply,
@@ -382,26 +437,20 @@ fn audio_thread_loop(
                     p.clear();
                     meter.reset();
                     let result = (|| -> Result<Option<f64>> {
-                        let file = File::open(&path)?;
-                        let decoder = Decoder::try_from(file)
-                            .map_err(|e| DesktopAudioError::Decode(e.to_string()))?;
-                        let decoded_secs = decoder.total_duration().map(|d| d.as_secs_f64());
-                        let gain = loudness_gain_factor(loudness_db);
-                        let clamped_vol = volume.clamp(0.0, 1.0);
-                        let effective_vol = (clamped_vol * gain).clamp(0.0, 1.5);
-                        p.set_volume(effective_vol);
-                        p.append(AudioMeterSource::new(decoder, meter.clone()));
-                        p.play();
-                        meter.muted.store(clamped_vol <= 0.001, Ordering::Relaxed);
-                        meter.active.store(true, Ordering::Relaxed);
-                        {
-                            let mut st = pos.lock().expect("position mutex poisoned");
-                            st.secs = 0.0;
-                            st.playing = true;
-                            st.last_tick = Some(Instant::now());
-                            st.loudness_gain = gain;
-                            st.user_volume = clamped_vol;
-                        }
+                        let decoded_secs = match input {
+                            AudioInput::File(path) => {
+                                let file = File::open(&path)?;
+                                let decoder = Decoder::try_from(file)
+                                    .map_err(|e| DesktopAudioError::Decode(e.to_string()))?;
+                                append_decoded(p, decoder, volume, loudness_db, &pos, &meter)
+                            }
+                            AudioInput::Memory(bytes) => {
+                                let cursor = Cursor::new(bytes);
+                                let decoder = Decoder::try_from(cursor)
+                                    .map_err(|e| DesktopAudioError::Decode(e.to_string()))?;
+                                append_decoded(p, decoder, volume, loudness_db, &pos, &meter)
+                            }
+                        };
                         active_playback = true;
                         Ok(decoded_secs)
                     })();

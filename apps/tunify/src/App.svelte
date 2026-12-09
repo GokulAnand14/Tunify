@@ -4,6 +4,7 @@
   import {
     Activity,
     Disc3,
+    Library,
     Minus,
     Pause,
     Play,
@@ -16,6 +17,7 @@
     SkipForward,
     Sparkles,
     Square,
+    VenetianMask,
     Volume2,
     X,
   } from "lucide-svelte";
@@ -36,7 +38,13 @@
   import { tunifyApi } from "./lib/api";
   import { dedupeTracks, formatArtists } from "./lib/format";
   import { createMobileAudioController, type MobileAudioController } from "./lib/mobileAudio";
-  import { downloadAndIngestSabrTrack, prefetchSabrTrack, warmSabrSession } from "./lib/sabrClient";
+  import { isMobileRuntime, isTouchLayout } from "./lib/platform";
+  import {
+    cancelSabrPrefetch,
+    downloadAndIngestSabrTrack,
+    prefetchSabrTrack,
+    warmSabrSession,
+  } from "./lib/sabrClient";
   import AiStudioPanel from "./lib/components/AiStudioPanel.svelte";
   import CommandSearch from "./lib/components/CommandSearch.svelte";
   import ContextMenu, { type ContextMenuState } from "./lib/components/ContextMenu.svelte";
@@ -70,6 +78,7 @@
     volume: 0.85,
     repeat: "off",
     shuffle: false,
+    incognito: false,
     queue: [],
   });
 
@@ -167,9 +176,7 @@
     let unlistenSabr: (() => void) | undefined;
     let unlistenAudioLevel: (() => void) | undefined;
 
-    const isMobileRuntime =
-      typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-    if (isMobileRuntime) {
+    if (isMobileRuntime()) {
       mobileAudio = createMobileAudioController({
         onPlaybackSync: (next) => (playback = next),
         onAudioLevel: (lvl) => {
@@ -179,6 +186,10 @@
         onPrevious: () => void handlePreviousTrack(),
         onSeek: (secs) => void tunifyApi.seekTo(secs).then((s) => (playback = s)),
         onTogglePlayPause: () => void tunifyApi.togglePlayPause().then((s) => (playback = s)),
+        onError: (trackId, msg) => {
+          globalError = msg;
+          void tunifyApi.reportPlaybackError(trackId, msg).then((s) => (playback = s)).catch(() => {});
+        },
       });
     }
 
@@ -333,7 +344,7 @@
 
   function scheduleNextPrefetch(state: PlaybackState) {
     if (prefetchTimer) clearTimeout(prefetchTimer);
-    if (!cachedProxyUrl || state.queue_index === undefined) return;
+    if (state.incognito || !cachedProxyUrl || state.queue_index === undefined) return;
     const nextTrack = state.queue[state.queue_index + 1];
     if (!nextTrack || nextTrack.id === state.current_track?.id) return;
     prefetchTimer = setTimeout(() => {
@@ -354,7 +365,9 @@
         meta.source_host,
       );
       scheduleNextPrefetch(playback);
-      historyTracks = await tunifyApi.listHistory(30);
+      if (!playback.incognito) {
+        historyTracks = await tunifyApi.listHistory(30);
+      }
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
       if (seq !== sabrSequence) return;
@@ -371,6 +384,7 @@
   function applyDispatch(dispatch: PlaybackDispatch, fallbackTrack?: Track) {
     cachedProxyUrl = dispatch.proxy_base_url;
     playback = dispatch.state;
+    mobileAudio?.syncMetadata(dispatch.state);
     const track = dispatch.state.current_track ?? fallbackTrack;
     if (dispatch.needs_sabr && track) {
       void runSabrPlayback(track, dispatch.proxy_base_url, dispatch.quality);
@@ -473,7 +487,7 @@
     try {
       const dispatch = await tunifyApi.playTrack(target, uniqueTracks, uniqueIndex);
       applyDispatch(dispatch, target);
-      if (!dispatch.needs_sabr) {
+      if (!dispatch.needs_sabr && !dispatch.state.incognito) {
         historyTracks = await tunifyApi.listHistory(30);
       }
     } catch (e) {
@@ -515,6 +529,23 @@
     try {
       const dispatch = await tunifyApi.nextTrack();
       applyDispatch(dispatch);
+    } catch (e) {
+      globalError = String(e);
+    }
+  }
+
+  async function handleToggleIncognito() {
+    const next = !playback.incognito;
+    if (next) {
+      if (prefetchTimer) {
+        clearTimeout(prefetchTimer);
+        prefetchTimer = null;
+      }
+      cancelSabrPrefetch();
+    }
+    globalError = "";
+    try {
+      playback = await tunifyApi.setIncognitoMode(next);
     } catch (e) {
       globalError = String(e);
     }
@@ -621,6 +652,7 @@
   role="application"
   oncontextmenu={(e) => {
     e.preventDefault();
+    if (isTouchLayout()) return;
     contextMenu = { kind: "surface", x: e.clientX, y: e.clientY };
   }}
 >
@@ -637,7 +669,7 @@
       <span class="wordmark">tunify</span>
     </button>
 
-    <nav class="studio-nav" aria-label="Primary views">
+    <nav class="studio-nav hide-sm" aria-label="Primary views">
       <button class:active={activeTab === "deck"} onclick={() => (activeTab = "deck")}>
         Deck
       </button>
@@ -645,7 +677,7 @@
         Library
       </button>
       {#if settings.ai_enabled}
-        <button class="hide-sm" class:active={activeTab === "ai"} onclick={() => (activeTab = "ai")}>
+        <button class:active={activeTab === "ai"} onclick={() => (activeTab = "ai")}>
           <Sparkles size={13} />
           AI Studio
         </button>
@@ -655,39 +687,34 @@
     <div class="bar-right">
       <button
         type="button"
+        class="incog-toggle"
+        class:active={playback.incognito}
+        onclick={handleToggleIncognito}
+        aria-pressed={playback.incognito}
+        aria-label={playback.incognito ? "Disable Incognito mode" : "Enable Incognito mode"}
+        data-tip={playback.incognito
+          ? "Incognito active · History & disk cache paused"
+          : "Incognito mode · Pause history & disk cache"}
+      >
+        <VenetianMask size={14} />
+        {#if playback.incognito}
+          <span class="incog-label mono">INCOGNITO</span>
+        {/if}
+      </button>
+
+      <button
+        type="button"
         class="search-trigger"
         onclick={() => (searchOpen = true)}
       >
         <Search size={14} />
-        <span class="hide-sm">Search</span>
+        <span>Search</span>
         <span class="kbd-hint mono hide-sm">/</span>
       </button>
 
-      {#if settings.ai_enabled}
-        <button
-          type="button"
-          class="icon-nav show-sm"
-          class:active={activeTab === "ai"}
-          onclick={() => (activeTab = "ai")}
-          aria-label="AI Studio"
-        >
-          <Sparkles size={15} />
-        </button>
-      {/if}
-
       <button
         type="button"
-        class="icon-nav show-sm"
-        class:active={activeTab === "inspector"}
-        onclick={openInspector}
-        aria-label="Stream Inspector"
-      >
-        <Activity size={15} />
-      </button>
-
-      <button
-        type="button"
-        class="icon-nav"
+        class="icon-nav hide-sm"
         class:active={activeTab === "settings"}
         onclick={() => (activeTab = "settings")}
         data-tip="Settings"
@@ -993,6 +1020,56 @@
     </div>
   </footer>
 
+  <nav class="mobile-nav" aria-label="Mobile navigation">
+    <button
+      type="button"
+      class="m-nav-btn"
+      class:active={activeTab === "deck"}
+      onclick={() => (activeTab = "deck")}
+    >
+      <Disc3 size={18} />
+      <span>Deck</span>
+    </button>
+    <button
+      type="button"
+      class="m-nav-btn"
+      class:active={activeTab === "library"}
+      onclick={() => (activeTab = "library")}
+    >
+      <Library size={18} />
+      <span>Library</span>
+    </button>
+    {#if settings.ai_enabled}
+      <button
+        type="button"
+        class="m-nav-btn"
+        class:active={activeTab === "ai"}
+        onclick={() => (activeTab = "ai")}
+      >
+        <Sparkles size={18} />
+        <span>AI</span>
+      </button>
+    {/if}
+    <button
+      type="button"
+      class="m-nav-btn"
+      class:active={activeTab === "inspector"}
+      onclick={openInspector}
+    >
+      <Activity size={18} />
+      <span>Signal</span>
+    </button>
+    <button
+      type="button"
+      class="m-nav-btn"
+      class:active={activeTab === "settings"}
+      onclick={() => (activeTab = "settings")}
+    >
+      <Settings size={18} />
+      <span>Settings</span>
+    </button>
+  </nav>
+
   <CommandSearch
     open={searchOpen}
     query={searchQuery}
@@ -1069,9 +1146,14 @@
     display: grid;
     grid-template-rows: 1fr var(--player-h);
     height: 100vh;
+    height: 100dvh;
     width: 100vw;
     overflow: hidden;
     background: var(--deck-bg);
+  }
+
+  .mobile-nav {
+    display: none;
   }
 
   .studio-bar {
@@ -1085,10 +1167,6 @@
     justify-content: space-between;
     gap: 12px;
     z-index: 30;
-  }
-
-  .show-sm {
-    display: none;
   }
 
   .brand-pill {
@@ -1211,6 +1289,44 @@
     background: rgba(255, 255, 255, 0.12);
   }
 
+  .incog-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 28px;
+    min-width: 28px;
+    padding: 0 7px;
+    border-radius: 999px;
+    color: var(--deck-muted);
+    border: 1px solid transparent;
+    transition:
+      color 140ms ease,
+      background-color 140ms ease,
+      border-color 140ms ease,
+      box-shadow 140ms ease;
+  }
+
+  .incog-toggle:hover {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .incog-toggle.active {
+    padding: 0 10px;
+    color: #e9d5ff;
+    background: rgba(139, 92, 246, 0.22);
+    border-color: rgba(167, 139, 250, 0.45);
+    box-shadow: 0 0 14px rgba(139, 92, 246, 0.22);
+  }
+
+  .incog-label {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    line-height: 1;
+  }
+
   .win-sep {
     width: 1px;
     height: 16px;
@@ -1246,9 +1362,10 @@
 
   .banner-err {
     position: absolute;
-    top: 58px;
+    top: calc(58px + env(safe-area-inset-top, 0px));
     left: 50%;
     transform: translateX(-50%);
+    max-width: calc(100vw - 28px);
     z-index: 35;
     border-radius: 999px;
     background: rgba(24, 14, 15, 0.94);
@@ -1436,50 +1553,50 @@
 
   @media (max-width: 900px) {
     .studio-shell {
-      grid-template-rows: 1fr auto;
+      grid-template-rows: 1fr auto auto;
     }
 
     .studio-bar {
-      gap: 6px;
+      gap: 8px;
     }
 
     .brand-pill {
-      padding: 0 10px 0 8px;
-      gap: 6px;
+      height: 36px;
+      padding: 0 12px 0 9px;
+      gap: 7px;
     }
 
     .wordmark {
-      font-size: 13.5px;
+      font-size: 14px;
     }
 
-    .studio-nav button {
-      padding: 0 10px;
-      font-size: 11.5px;
+    .bar-right {
+      padding: 4px;
     }
 
     .search-trigger {
-      padding: 0 7px;
+      height: 28px;
+      padding: 0 12px;
+      font-size: 12.5px;
+      font-weight: 500;
     }
 
     .hide-sm {
-      display: none;
-    }
-
-    .show-sm {
-      display: grid;
+      display: none !important;
     }
 
     .panel-scroll {
-      padding: 64px 14px 20px;
+      padding: calc(64px + env(safe-area-inset-top, 0px)) 14px 20px;
     }
 
     .analog-console {
       grid-row: 2;
       flex-wrap: wrap;
-      padding: 8px 14px calc(10px + env(safe-area-inset-bottom));
-      gap: 6px;
+      padding: 10px 14px 8px;
+      gap: 7px;
       background: rgba(14, 15, 19, 0.96);
       backdrop-filter: blur(18px);
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
     }
 
     .console-left {
@@ -1493,9 +1610,18 @@
       width: auto;
     }
 
+    .transport-cluster {
+      gap: 4px;
+    }
+
+    .t-btn {
+      width: 34px;
+      height: 34px;
+    }
+
     .play-trigger {
-      width: 36px;
-      height: 36px;
+      width: 38px;
+      height: 38px;
     }
 
     .console-center {
@@ -1504,6 +1630,39 @@
 
     .console-right {
       display: none;
+    }
+
+    .mobile-nav {
+      grid-row: 3;
+      display: flex;
+      align-items: stretch;
+      justify-content: space-around;
+      gap: 4px;
+      padding: 6px 10px max(8px, env(safe-area-inset-bottom, 0px));
+      background: #0b0c0f;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      z-index: 26;
+    }
+
+    .m-nav-btn {
+      flex: 1;
+      min-height: 46px;
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: var(--deck-muted);
+      transition: color 130ms ease, background-color 130ms ease;
+    }
+
+    .m-nav-btn.active {
+      color: var(--accent);
+      background: rgba(235, 50, 35, 0.11);
     }
   }
 </style>

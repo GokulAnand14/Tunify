@@ -97,6 +97,8 @@ pub struct PlaybackState {
     pub volume: f32,
     pub repeat: RepeatMode,
     pub shuffle: bool,
+    #[serde(default)]
+    pub incognito: bool,
     pub queue: Vec<Track>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_index: Option<usize>,
@@ -115,6 +117,7 @@ impl Default for PlaybackState {
             volume: 0.85,
             repeat: RepeatMode::Off,
             shuffle: false,
+            incognito: false,
             queue: Vec::new(),
             queue_index: None,
             error: None,
