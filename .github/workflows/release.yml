@@ -130,6 +130,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: gradle/actions/setup-gradle@v4
+
       - name: Build Rust Android libraries and Capacitor APK
         env:
           TUNIFY_RUST_PROFILE: release
@@ -137,7 +139,7 @@ jobs:
           pnpm install --frozen-lockfile
           bash apps/mobile/scripts/build-rust-android.sh
           pnpm --filter @tunify/mobile cap:sync
-          cd apps/mobile/android && chmod +x gradlew && ./gradlew assembleDebug
+          cd apps/mobile/android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon --max-workers=2
 
       - name: Upload Android APK
         uses: softprops/action-gh-release@v2
