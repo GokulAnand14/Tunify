@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::error::{CoreError, Result};
 use crate::models::{
     AppSettings, AudioQuality, DEFAULT_AI_ENDPOINT, DEFAULT_AI_MODEL, LibraryExport, LyricsResult,
-    LyricsSource, Playlist, PlaylistDetail, Track,
+    LyricsSource, PersistedPlaybackSession, Playlist, PlaylistDetail, Track,
 };
 
 const SETTING_AI_ENABLED: &str = "ai_enabled";
@@ -18,6 +18,7 @@ const SETTING_AI_ENDPOINT: &str = "ai_endpoint";
 const SETTING_SPONSORBLOCK_ENABLED: &str = "sponsorblock_enabled";
 const SETTING_AUDIO_QUALITY: &str = "preferred_audio_quality";
 const SETTING_CACHE_MAX_MB: &str = "cache_max_mb";
+const SETTING_PLAYBACK_SESSION: &str = "playback_session";
 
 pub struct Database {
     conn: Mutex<Connection>,
@@ -513,6 +514,41 @@ impl Database {
             )
             .optional()?;
         Ok(value.filter(|s| !s.trim().is_empty()))
+    }
+
+    pub fn save_playback_session(&self, session: Option<&PersistedPlaybackSession>) -> Result<()> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        match session {
+            Some(sess) if !sess.queue.is_empty() => {
+                let json = serde_json::to_string(sess)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                    params![SETTING_PLAYBACK_SESSION, json],
+                )?;
+            }
+            _ => {
+                conn.execute(
+                    "DELETE FROM settings WHERE key = ?1",
+                    params![SETTING_PLAYBACK_SESSION],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_playback_session(&self) -> Result<Option<PersistedPlaybackSession>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![SETTING_PLAYBACK_SESSION],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = value else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<PersistedPlaybackSession>(&raw).ok())
     }
 
     pub fn get_cached_lyrics(&self, track_id: &str) -> Result<Option<LyricsResult>> {

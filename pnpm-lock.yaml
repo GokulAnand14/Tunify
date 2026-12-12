@@ -85,6 +85,31 @@ importers:
         specifier: ^6.3.0
         version: 6.4.6(@types/node@26.6.11)
 
+  apps/web:
+    dependencies:
+      animejs:
+        specifier: ^5.0.1
+        version: 5.0.1
+      lucide-svelte:
+        specifier: ^0.511.0
+        version: 0.511.0(svelte@5.59.2)
+    devDependencies:
+      '@sveltejs/vite-plugin-svelte':
+        specifier: ^5.0.3
+        version: 5.1.1(svelte@5.59.2)(vite@6.4.6(@types/node@26.6.11))
+      svelte:
+        specifier: ^5.28.0
+        version: 5.59.2
+      svelte-check:
+        specifier: ^4.1.6
+        version: 4.7.9(picomatch@4.0.7)(svelte@5.59.2)(typescript@5.9.3)
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+      vite:
+        specifier: ^6.3.0
+        version: 6.4.6(@types/node@26.6.11)
+
   packages/shared-types:
     devDependencies:
       typescript:
@@ -640,6 +665,17 @@ packages:
     resolution: {integrity: sha512-o9iM2eTePg7zrZQNoC80Dgljvz53u6MT0EPeBshRKipEl2K3825mthxQCGsYkHob7pFZ/VCwKXMJJ5qa8Z44EA==}
     engines: {node: '>=18.18'}
     hasBin: true
+
+  animejs@5.0.1:
+    resolution: {integrity: sha512-GHtCu9uDUcVxDjGFiZ5VGN5OZSt3KExdMrtITnRXYQIZXt8GmHeImjI5uno6lDXhdEQ0SIoWbqX73m1kFaDYhw==}
+    peerDependencies:
+      '@types/three': '>=0.150.0'
+      three: '>=0.150.0'
+    peerDependenciesMeta:
+      '@types/three':
+        optional: true
+      three:
+        optional: true
 
   ansi-regex@5.0.1:
     resolution: {integrity: sha512-quJQXlTSUGL2LH9SUXo8VwsY4soanhgo6LNSm84E1LBcE8s3O0wpdiRzyR9z/ZZJMlMWv37qOOb9pdJlMUEKFQ==}
@@ -1552,6 +1588,8 @@ snapshots:
   acorn@8.19.0: {}
 
   agent-cli-detector@0.1.8: {}
+
+  animejs@5.0.1: {}
 
   ansi-regex@5.0.1: {}
 

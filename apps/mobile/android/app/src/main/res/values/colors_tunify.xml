@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="tunify_deck_bg">#121316</color>
+    <color name="tunify_deck_surface">#181A1F</color>
+    <color name="tunify_crimson">#EB3223</color>
+    <color name="tunify_crimson_dark">#C92014</color>
+    <color name="tunify_text">#F2EFE9</color>
+</resources>

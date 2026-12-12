@@ -151,6 +151,58 @@ impl QueueManager {
         true
     }
 
+    pub fn move_track(&mut self, from: usize, to: usize) -> bool {
+        let len = self.tracks.len();
+        if from >= len || to >= len || from == to {
+            return false;
+        }
+        let item = self.tracks.remove(from);
+        self.tracks.insert(to, item);
+
+        for slot in &mut self.play_order {
+            let idx = *slot;
+            *slot = if idx == from {
+                to
+            } else if from < to && idx > from && idx <= to {
+                idx - 1
+            } else if from > to && idx >= to && idx < from {
+                idx + 1
+            } else {
+                idx
+            };
+        }
+        true
+    }
+
+    pub fn restore(
+        &mut self,
+        tracks: Vec<Track>,
+        current_index: Option<usize>,
+        shuffle: bool,
+        repeat: RepeatMode,
+    ) {
+        let mut seen = HashSet::with_capacity(tracks.len());
+        let mut deduped = Vec::with_capacity(tracks.len());
+        for track in tracks {
+            if seen.insert(track.id.clone()) {
+                deduped.push(track);
+            }
+        }
+        self.tracks = deduped;
+        self.shuffle = shuffle;
+        self.repeat = repeat;
+
+        if self.tracks.is_empty() {
+            self.play_order.clear();
+            self.order_pos = None;
+            return;
+        }
+
+        let target = current_index.map(|i| i.min(self.tracks.len() - 1));
+        self.rebuild_order(target);
+        self.order_pos = target.and_then(|c| self.play_order.iter().position(|&i| i == c));
+    }
+
     pub fn clear(&mut self) {
         self.tracks.clear();
         self.play_order.clear();
@@ -329,5 +381,37 @@ mod tests {
         q.enqueue_next(make_track("c"));
         assert_eq!(q.tracks().len(), 3);
         assert_eq!(q.next(true).map(|t| t.id.as_str()), Some("c"));
+    }
+
+    #[test]
+    fn move_track_updates_play_order_and_preserves_current() {
+        let mut q = QueueManager::new();
+        q.set_queue(vec![make_track("a"), make_track("b"), make_track("c")], 1);
+        assert_eq!(q.current_track().map(|t| t.id.as_str()), Some("b"));
+
+        assert!(q.move_track(1, 0));
+        assert_eq!(q.tracks()[0].id, "b");
+        assert_eq!(q.tracks()[1].id, "a");
+        assert_eq!(q.current_track().map(|t| t.id.as_str()), Some("b"));
+        assert_eq!(q.current_index(), Some(0));
+
+        assert!(q.move_track(2, 0));
+        assert_eq!(q.tracks()[0].id, "c");
+        assert_eq!(q.tracks()[1].id, "b");
+        assert_eq!(q.current_index(), Some(1));
+    }
+
+    #[test]
+    fn restore_recovers_queue_position_and_modes() {
+        let mut q = QueueManager::new();
+        q.restore(
+            vec![make_track("a"), make_track("b"), make_track("c")],
+            Some(2),
+            true,
+            RepeatMode::All,
+        );
+        assert_eq!(q.current_track().map(|t| t.id.as_str()), Some("c"));
+        assert!(q.shuffle());
+        assert_eq!(q.repeat(), RepeatMode::All);
     }
 }

@@ -81,6 +81,9 @@ export const tunifyApi = {
   enqueueTrack: (track: Track, playNext = false) =>
     invoke<PlaybackState>("enqueue_track", { track, playNext }),
   removeFromQueue: (index: number) => invoke<PlaybackState>("remove_from_queue", { index }),
+  moveQueueItem: (fromIndex: number, toIndex: number) =>
+    invoke<PlaybackState>("move_queue_item", { fromIndex, toIndex }),
+  clearQueue: () => invoke<PlaybackState>("clear_queue"),
   getPlaybackState: () => invoke<PlaybackState>("get_playback_state"),
   setIncognitoMode: (enabled: boolean) =>
     invoke<PlaybackState>("set_incognito_mode", { enabled }),

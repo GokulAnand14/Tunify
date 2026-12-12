@@ -19,4 +19,10 @@
     <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
         <item name="android:background">@drawable/splash</item>
     </style>
+
+    <style name="TunifyCarTheme" parent="Theme.AppCompat">
+        <item name="colorPrimary">@color/tunify_deck_bg</item>
+        <item name="colorPrimaryDark">@color/tunify_deck_bg</item>
+        <item name="colorAccent">@color/tunify_crimson</item>
+    </style>
 </resources>

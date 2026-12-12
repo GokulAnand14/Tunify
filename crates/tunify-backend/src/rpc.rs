@@ -274,6 +274,13 @@ struct IndexArg {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct MoveQueueArg {
+    from_index: usize,
+    to_index: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct EnabledArg {
     enabled: bool,
 }
@@ -512,6 +519,14 @@ async fn handle_rpc(
             };
             ok_json(engine.remove_from_queue(args.index).await)
         }
+        "move_queue_item" => {
+            let args: MoveQueueArg = match parse_args(&body) {
+                Ok(a) => a,
+                Err(e) => return ok_json::<()>(Err(e)),
+            };
+            ok_json(engine.move_queue_item(args.from_index, args.to_index).await)
+        }
+        "clear_queue" => ok_json(engine.clear_queue().await),
         "get_playback_state" => ok_json(Ok(engine.get_playback_state())),
         "set_incognito_mode" => {
             let args: EnabledArg = match parse_args(&body) {

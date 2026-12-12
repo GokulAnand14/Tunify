@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -16,7 +17,7 @@ use tunify_backend::{
     AudioBackend, AudioLevelPayload, BackendSink, RpcServerHandle, SabrRequiredPayload,
     TunifyEngine, TunifyRpcServer,
 };
-use tunify_core::{PlaybackState, PlaybackStatus};
+use tunify_core::{PlaybackState, PlaybackStatus, Playlist, RepeatMode, Track};
 
 struct AndroidCallbackBridge {
     jvm: JavaVM,
@@ -71,6 +72,7 @@ struct AudioDirectiveJson<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MetadataPayloadJson {
+    track_id: String,
     title: String,
     artist: String,
     album: String,
@@ -78,6 +80,11 @@ struct MetadataPayloadJson {
     status: PlaybackStatus,
     duration_secs: f64,
     position_secs: f64,
+    is_liked: bool,
+    shuffle: bool,
+    repeat: RepeatMode,
+    queue_size: usize,
+    queue_index: Option<usize>,
 }
 
 struct AndroidAudioBackend {
@@ -399,6 +406,58 @@ impl AndroidSink {
             }
         }
     }
+
+    fn push_metadata_snapshot(&self, state: &PlaybackState, is_liked: bool) {
+        let (track_id, title, artist, album, artwork_url) = match &state.current_track {
+            Some(t) => {
+                let artists = t
+                    .artists
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    t.id.clone(),
+                    t.title.clone(),
+                    if artists.is_empty() {
+                        "Tunify".to_string()
+                    } else {
+                        artists
+                    },
+                    t.album
+                        .as_ref()
+                        .map(|a| a.title.clone())
+                        .unwrap_or_else(|| "Tunify".to_string()),
+                    t.thumbnail_url.clone(),
+                )
+            }
+            None => (
+                String::new(),
+                "Tunify".to_string(),
+                String::new(),
+                "Tunify".to_string(),
+                None,
+            ),
+        };
+        if let Ok(json) = serde_json::to_string(&MetadataPayloadJson {
+            track_id,
+            title,
+            artist,
+            album,
+            artwork_url,
+            status: state.status,
+            duration_secs: state.duration_secs,
+            position_secs: state.position_secs,
+            is_liked,
+            shuffle: state.shuffle,
+            repeat: state.repeat,
+            queue_size: state.queue.len(),
+            queue_index: state.queue_index,
+        }) {
+            self.bridge
+                .call_json_method("onPlaybackMetadata", "(Ljava/lang/String;)V", &json);
+        }
+    }
 }
 
 impl BackendSink for AndroidSink {
@@ -410,7 +469,23 @@ impl BackendSink for AndroidSink {
             .as_ref()
             .map(|t| t.id.as_str())
             .unwrap_or("");
-        let status_key = format!("{track_id}:{:?}:{:.0}", state.status, state.duration_secs);
+        let is_liked = if track_id.is_empty() {
+            false
+        } else {
+            RUNTIME
+                .get()
+                .map(|rt| rt.engine.db.is_liked(track_id).unwrap_or(false))
+                .unwrap_or(false)
+        };
+        let status_key = format!(
+            "{track_id}:{:?}:{:.0}:{}:{:?}:{}:{:?}:{is_liked}",
+            state.status,
+            state.duration_secs,
+            state.shuffle,
+            state.repeat,
+            state.queue.len(),
+            state.queue_index
+        );
         let should_push_meta = {
             let mut guard = self.last_meta_key.lock().expect("meta key mutex");
             if *guard == status_key {
@@ -422,47 +497,7 @@ impl BackendSink for AndroidSink {
         };
 
         if should_push_meta {
-            let (title, artist, album, artwork_url) = match &state.current_track {
-                Some(t) => {
-                    let artists = t
-                        .artists
-                        .iter()
-                        .map(|a| a.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    (
-                        t.title.clone(),
-                        if artists.is_empty() {
-                            "Tunify".to_string()
-                        } else {
-                            artists
-                        },
-                        t.album
-                            .as_ref()
-                            .map(|a| a.title.clone())
-                            .unwrap_or_else(|| "Tunify".to_string()),
-                        t.thumbnail_url.clone(),
-                    )
-                }
-                None => (
-                    "Tunify".to_string(),
-                    String::new(),
-                    "Tunify".to_string(),
-                    None,
-                ),
-            };
-            if let Ok(json) = serde_json::to_string(&MetadataPayloadJson {
-                title,
-                artist,
-                album,
-                artwork_url,
-                status: state.status,
-                duration_secs: state.duration_secs,
-                position_secs: state.position_secs,
-            }) {
-                self.bridge
-                    .call_json_method("onPlaybackMetadata", "(Ljava/lang/String;)V", &json);
-            }
+            self.push_metadata_snapshot(state, is_liked);
         }
     }
 
@@ -480,6 +515,9 @@ struct AndroidRuntime {
     engine: Arc<TunifyEngine>,
     rpc: RpcServerHandle,
     bridge: Arc<AndroidCallbackBridge>,
+    sink: Arc<AndroidSink>,
+    cached_home: Mutex<Vec<Track>>,
+    cached_search: Mutex<Vec<Track>>,
 }
 
 static RUNTIME: OnceLock<Arc<AndroidRuntime>> = OnceLock::new();
@@ -626,6 +664,7 @@ fn init_or_get_runtime(
     let audio_backend = Arc::new(AndroidAudioBackend::new(Arc::clone(&bridge)));
     let audio_for_proxy = Arc::clone(&audio_backend);
     let sink = Arc::new(AndroidSink::new(Arc::clone(&bridge), events_tx.clone()));
+    let sink_for_engine: Arc<dyn BackendSink> = Arc::clone(&sink) as Arc<dyn BackendSink>;
 
     let tokio = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -638,7 +677,7 @@ fn init_or_get_runtime(
             &PathBuf::from(cache_dir),
             app_version,
             audio_backend,
-            sink,
+            sink_for_engine,
         )
         .await?;
         audio_for_proxy.set_proxy(engine.proxy.clone());
@@ -653,6 +692,9 @@ fn init_or_get_runtime(
         engine,
         rpc,
         bridge,
+        sink,
+        cached_home: Mutex::new(Vec::new()),
+        cached_search: Mutex::new(Vec::new()),
     });
 
     if RUNTIME.set(Arc::clone(&rt)).is_err() {
@@ -919,4 +961,544 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeSabrFetch<'local>(
     error: JString<'local>,
 ) {
     handle_bg_payload_callback(&mut env, req_id, ok, payload, error, "SABR WebView fetch");
+}
+
+fn finish_jstring(env: &mut JNIEnv<'_>, result: Result<String, String>) -> jstring {
+    match result {
+        Ok(json) => env
+            .new_string(json)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(err) => {
+            let _ = env.throw_new("java/lang/RuntimeException", err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaylistPreviewJson {
+    playlist: Playlist,
+    cover_url: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LibrarySnapshotJson {
+    liked: Vec<Track>,
+    playlists: Vec<PlaylistPreviewJson>,
+    history: Vec<Track>,
+    queue: Vec<Track>,
+    queue_index: Option<usize>,
+    current_track: Option<Track>,
+    current_liked: bool,
+    shuffle: bool,
+    repeat: RepeatMode,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayItemResultJson {
+    ok: bool,
+    track: Option<Track>,
+    stream_url: Option<String>,
+    needs_sabr: bool,
+}
+
+fn search_local_library(engine: &TunifyEngine, query: &str) -> Vec<Track> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut matches = Vec::new();
+    let mut candidates = engine.db.list_liked_tracks().unwrap_or_default();
+    candidates.extend(engine.db.list_history(50).unwrap_or_default());
+    for pl in engine.db.list_playlists().unwrap_or_default() {
+        if let Ok(detail) = engine.db.get_playlist_detail(&pl.id) {
+            candidates.extend(detail.tracks);
+        }
+    }
+    for track in candidates {
+        if !seen.insert(track.id.clone()) {
+            continue;
+        }
+        let title_match = track.title.to_lowercase().contains(&q);
+        let artist_match = track
+            .artists
+            .iter()
+            .any(|a| a.name.to_lowercase().contains(&q));
+        let album_match = track
+            .album
+            .as_ref()
+            .map(|a| a.title.to_lowercase().contains(&q))
+            .unwrap_or(false);
+        if title_match || artist_match || album_match {
+            matches.push(track);
+            if matches.len() >= 25 {
+                break;
+            }
+        }
+    }
+    matches
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeGetLibrarySnapshotJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res = (|| -> Result<String, String> {
+        let rt = RUNTIME
+            .get()
+            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+        let liked = rt.engine.db.list_liked_tracks().unwrap_or_default();
+        let history = rt.engine.db.list_history(30).unwrap_or_default();
+        let raw_playlists = rt.engine.db.list_playlists().unwrap_or_default();
+        let playlists = raw_playlists
+            .into_iter()
+            .map(|playlist| {
+                let cover_url = rt
+                    .engine
+                    .db
+                    .get_playlist_detail(&playlist.id)
+                    .ok()
+                    .and_then(|d| {
+                        d.tracks
+                            .into_iter()
+                            .find_map(|t| t.thumbnail_url.filter(|u| !u.is_empty()))
+                    });
+                PlaylistPreviewJson {
+                    playlist,
+                    cover_url,
+                }
+            })
+            .collect();
+
+        let pb = rt.engine.playback.lock().expect("pb mutex").clone();
+        let current_liked = pb
+            .current_track
+            .as_ref()
+            .map(|t| rt.engine.db.is_liked(&t.id).unwrap_or(false))
+            .unwrap_or(false);
+
+        let snap = LibrarySnapshotJson {
+            liked,
+            playlists,
+            history,
+            queue: pb.queue,
+            queue_index: pb.queue_index,
+            current_track: pb.current_track,
+            current_liked,
+            shuffle: pb.shuffle,
+            repeat: pb.repeat,
+        };
+        serde_json::to_string(&snap).map_err(|e| e.to_string())
+    })();
+    finish_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeGetHomeTracksJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res = (|| -> Result<String, String> {
+        let rt = RUNTIME
+            .get()
+            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+        let engine = Arc::clone(&rt.engine);
+        let tracks = rt.tokio.block_on(async move {
+            let mut merged = Vec::new();
+            let mut seen = HashSet::new();
+
+            if let Ok(history) = engine.list_history(Some(10)).await {
+                for t in history {
+                    if seen.insert(t.id.clone()) {
+                        merged.push(t);
+                    }
+                }
+            }
+            if let Ok(charts) = engine.get_home_recommendations().await {
+                for t in charts {
+                    if seen.insert(t.id.clone()) {
+                        merged.push(t);
+                    }
+                }
+            }
+            if merged.is_empty() {
+                if let Ok(liked) = engine.list_liked_tracks().await {
+                    for t in liked {
+                        if seen.insert(t.id.clone()) {
+                            merged.push(t);
+                        }
+                    }
+                }
+            }
+            merged.truncate(32);
+            merged
+        });
+        *rt.cached_home.lock().expect("cached_home mutex") = tracks.clone();
+        serde_json::to_string(&tracks).map_err(|e| e.to_string())
+    })();
+    finish_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeGetPlaylistDetailJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    playlist_id: JString<'local>,
+) -> jstring {
+    let res = (|| -> Result<String, String> {
+        let pid = read_jstring(&mut env, playlist_id)?;
+        let rt = RUNTIME
+            .get()
+            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+        let detail = rt
+            .engine
+            .db
+            .get_playlist_detail(&pid)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&detail).map_err(|e| e.to_string())
+    })();
+    finish_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeSearchTracksJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    query: JString<'local>,
+) -> jstring {
+    let res = (|| -> Result<String, String> {
+        let q = read_jstring(&mut env, query)?;
+        let rt = RUNTIME
+            .get()
+            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+        let engine = Arc::clone(&rt.engine);
+        let q_clone = q.clone();
+        let mut tracks = rt
+            .tokio
+            .block_on(async move { engine.search_music(q_clone).await })
+            .unwrap_or_default();
+        if tracks.is_empty() {
+            tracks = search_local_library(&rt.engine, &q);
+        }
+        tracks.truncate(25);
+        *rt.cached_search.lock().expect("cached_search mutex") = tracks.clone();
+        serde_json::to_string(&tracks).map_err(|e| e.to_string())
+    })();
+    finish_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativePlayMediaItem<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    media_id: JString<'local>,
+    search_query: JString<'local>,
+) -> jstring {
+    let res = (|| -> Result<String, String> {
+        let mid = if media_id.is_null() {
+            String::new()
+        } else {
+            read_jstring(&mut env, media_id)?
+        };
+        let sq = if search_query.is_null() {
+            String::new()
+        } else {
+            read_jstring(&mut env, search_query)?
+        };
+        let rt = RUNTIME
+            .get()
+            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+        let engine = Arc::clone(&rt.engine);
+        let home_snapshot = rt.cached_home.lock().expect("cached_home mutex").clone();
+        let search_snapshot = rt.cached_search.lock().expect("cached_search mutex").clone();
+
+        let dispatch_res = rt.tokio.block_on(async move {
+            let trimmed_sq = sq.trim();
+            if !trimmed_sq.is_empty() {
+                let mut results = engine
+                    .search_music(trimmed_sq.to_string())
+                    .await
+                    .unwrap_or_default();
+                if results.is_empty() {
+                    results = search_local_library(&engine, trimmed_sq);
+                }
+                let first = results
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| format!("No tracks found for \"{trimmed_sq}\""))?;
+                return engine.play_track(first, Some(results), Some(0)).await;
+            }
+
+            if mid == "action:shuffle_liked" {
+                let liked = engine.list_liked_tracks().await?;
+                let first = liked
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "No liked tracks to shuffle".to_string())?;
+                {
+                    let mut q = engine.queue.lock().expect("queue mutex");
+                    if !q.shuffle() {
+                        q.toggle_shuffle();
+                    }
+                    engine.playback.lock().expect("pb mutex").shuffle = q.shuffle();
+                }
+                return engine.play_track(first, Some(liked), Some(0)).await;
+            }
+
+            if let Some(pid) = mid.strip_prefix("action:shuffle_playlist:") {
+                let detail = engine.get_playlist_detail(pid.to_string()).await?;
+                let first = detail
+                    .tracks
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Playlist is empty".to_string())?;
+                {
+                    let mut q = engine.queue.lock().expect("queue mutex");
+                    if !q.shuffle() {
+                        q.toggle_shuffle();
+                    }
+                    engine.playback.lock().expect("pb mutex").shuffle = q.shuffle();
+                }
+                return engine.play_track(first, Some(detail.tracks), Some(0)).await;
+            }
+
+            if let Some(rest) = mid.strip_prefix("track:queue:") {
+                if let Some((idx_str, track_id)) = rest.split_once(':') {
+                    let target_idx = idx_str.parse::<usize>().ok();
+                    let found = {
+                        let mut q = engine.queue.lock().expect("queue mutex");
+                        let resolved_idx = target_idx
+                            .filter(|&i| q.tracks().get(i).map(|t| t.id.as_str()) == Some(track_id))
+                            .or_else(|| q.tracks().iter().position(|t| t.id == track_id));
+                        resolved_idx.and_then(|i| q.jump_to(i).cloned())
+                    };
+                    if let Some(track) = found {
+                        return engine.play_track(track.clone(), None, None).await;
+                    }
+                }
+            }
+
+            if let Some(rest) = mid.strip_prefix("track:playlist:") {
+                if let Some((pid, track_id)) = rest.split_once(':') {
+                    let detail = engine.get_playlist_detail(pid.to_string()).await?;
+                    if let Some((idx, track)) = detail
+                        .tracks
+                        .iter()
+                        .enumerate()
+                        .find(|(_, t)| t.id == track_id)
+                    {
+                        return engine
+                            .play_track(track.clone(), Some(detail.tracks), Some(idx))
+                            .await;
+                    }
+                }
+            }
+
+            if let Some(track_id) = mid.strip_prefix("track:liked:") {
+                let liked = engine.list_liked_tracks().await?;
+                if let Some((idx, track)) = liked.iter().enumerate().find(|(_, t)| t.id == track_id)
+                {
+                    return engine.play_track(track.clone(), Some(liked), Some(idx)).await;
+                }
+            }
+
+            if let Some(track_id) = mid.strip_prefix("track:home:") {
+                if let Some((idx, track)) = home_snapshot
+                    .iter()
+                    .enumerate()
+                    .find(|(_, t)| t.id == track_id)
+                {
+                    return engine
+                        .play_track(track.clone(), Some(home_snapshot), Some(idx))
+                        .await;
+                }
+                let history = engine.list_history(Some(30)).await.unwrap_or_default();
+                if let Some((idx, track)) = history.iter().enumerate().find(|(_, t)| t.id == track_id)
+                {
+                    return engine
+                        .play_track(track.clone(), Some(history), Some(idx))
+                        .await;
+                }
+            }
+
+            if let Some(track_id) = mid.strip_prefix("track:search:") {
+                if let Some((idx, track)) = search_snapshot
+                    .iter()
+                    .enumerate()
+                    .find(|(_, t)| t.id == track_id)
+                {
+                    return engine
+                        .play_track(track.clone(), Some(search_snapshot), Some(idx))
+                        .await;
+                }
+            }
+
+            // Fallback: treat raw ID or suffix as video/track ID or search
+            let candidate_id = mid.rsplit(':').next().unwrap_or(&mid);
+            let mut results = engine.search_music(candidate_id.to_string()).await?;
+            let found = results
+                .iter()
+                .position(|t| t.id == candidate_id)
+                .unwrap_or(0);
+            if results.is_empty() {
+                return Err(format!("Track not found: {mid}"));
+            }
+            let track = results.remove(found);
+            let mut queue = Vec::with_capacity(results.len() + 1);
+            queue.push(track.clone());
+            queue.extend(results);
+            engine.play_track(track, Some(queue), Some(0)).await
+        })?;
+
+        let out = PlayItemResultJson {
+            ok: true,
+            track: dispatch_res.state.current_track,
+            stream_url: dispatch_res.state.stream_info.map(|s| s.proxy_url),
+            needs_sabr: dispatch_res.needs_sabr,
+        };
+        serde_json::to_string(&out).map_err(|e| e.to_string())
+    })();
+    finish_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeJumpQueueIndex<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    index: jni::sys::jint,
+) -> jstring {
+    let res = (|| -> Result<String, String> {
+        let rt = RUNTIME
+            .get()
+            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+        let idx = index.max(0) as usize;
+        let engine = Arc::clone(&rt.engine);
+        let dispatch_res = rt.tokio.block_on(async move {
+            let (tracks, chosen) = {
+                let mut q = engine.queue.lock().expect("queue mutex");
+                let track = q
+                    .jump_to(idx)
+                    .cloned()
+                    .ok_or_else(|| "Invalid queue index".to_string())?;
+                (q.tracks().to_vec(), track)
+            };
+            engine.play_track(chosen, Some(tracks), Some(idx)).await
+        })?;
+        let out = PlayItemResultJson {
+            ok: true,
+            track: dispatch_res.state.current_track,
+            stream_url: dispatch_res.state.stream_info.map(|s| s.proxy_url),
+            needs_sabr: dispatch_res.needs_sabr,
+        };
+        serde_json::to_string(&out).map_err(|e| e.to_string())
+    })();
+    finish_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeToggleLikeCurrent<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    let Some(rt) = RUNTIME.get() else {
+        return 0;
+    };
+    let current = rt
+        .engine
+        .playback
+        .lock()
+        .expect("pb mutex")
+        .current_track
+        .clone();
+    let Some(track) = current else {
+        return 0;
+    };
+    let engine = Arc::clone(&rt.engine);
+    let liked = rt
+        .tokio
+        .block_on(async move { engine.toggle_like(track).await })
+        .unwrap_or(false);
+    let pb = rt.engine.playback.lock().expect("pb mutex").clone();
+    rt.sink.push_metadata_snapshot(&pb, liked);
+    if liked { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeToggleShuffle<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    let Some(rt) = RUNTIME.get() else {
+        return 0;
+    };
+    let engine = Arc::clone(&rt.engine);
+    let shuffle = rt
+        .tokio
+        .block_on(async move { engine.toggle_shuffle().await })
+        .map(|pb| pb.shuffle)
+        .unwrap_or(false);
+    if shuffle { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeCycleRepeat<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res = (|| -> Result<String, String> {
+        let rt = RUNTIME
+            .get()
+            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+        let engine = Arc::clone(&rt.engine);
+        let repeat = rt
+            .tokio
+            .block_on(async move { engine.cycle_repeat().await })?
+            .repeat;
+        let label = match repeat {
+            RepeatMode::Off => "off",
+            RepeatMode::All => "all",
+            RepeatMode::One => "one",
+        };
+        Ok(label.to_string())
+    })();
+    finish_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeStartCurrentTrackRadio<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    let Some(rt) = RUNTIME.get() else {
+        return 0;
+    };
+    let current = rt
+        .engine
+        .playback
+        .lock()
+        .expect("pb mutex")
+        .current_track
+        .clone();
+    let Some(track) = current else {
+        return 0;
+    };
+    let engine = Arc::clone(&rt.engine);
+    let ok = rt
+        .tokio
+        .block_on(async move {
+            let radio = engine.get_track_radio(track.id.clone()).await?;
+            if radio.is_empty() {
+                return Err("No radio tracks returned".to_string());
+            }
+            engine.replace_queue_preserving_current(track, radio).await?;
+            Ok::<_, String>(())
+        })
+        .is_ok();
+    if ok { 1 } else { 0 }
 }

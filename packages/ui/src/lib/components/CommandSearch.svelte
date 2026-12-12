@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Disc3, Heart, MoreHorizontal, Play, Search, X } from "lucide-svelte";
+  import { onMount } from "svelte";
+  import { Clock, Disc3, Heart, MoreHorizontal, Play, Search, X } from "lucide-svelte";
   import type { Playlist, SearchSuggestions, Track } from "@tunify/shared-types";
   import { formatArtists, formatDuration } from "../format";
   import TrackArtwork from "./TrackArtwork.svelte";
@@ -48,9 +49,46 @@
     onContextTrack,
   }: Props = $props();
 
+  const RECENT_SEARCHES_KEY = "tunify.recentSearches";
+
   let inputEl = $state<HTMLInputElement | null>(null);
   let selectedIdx = $state(-1);
   let listEl = $state<HTMLDivElement | null>(null);
+  let recentSearches = $state<string[]>([]);
+
+  onMount(() => {
+    try {
+      const raw = localStorage.getItem(RECENT_SEARCHES_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          recentSearches = parsed.filter((x): x is string => typeof x === "string").slice(0, 6);
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  });
+
+  function saveRecent(list: string[]) {
+    recentSearches = list;
+    try {
+      localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(list));
+    } catch {
+      // ignore
+    }
+  }
+
+  function recordRecent(term: string) {
+    const clean = term.trim();
+    if (clean.length < 2) return;
+    const next = [clean, ...recentSearches.filter((t) => t.toLowerCase() !== clean.toLowerCase())].slice(0, 6);
+    saveRecent(next);
+  }
+
+  function removeRecent(term: string) {
+    saveRecent(recentSearches.filter((t) => t !== term));
+  }
 
   $effect(() => {
     if (open) {
@@ -118,9 +156,11 @@
         onsubmit={(e) => {
           e.preventDefault();
           if (selectedIdx >= 0 && results[selectedIdx]) {
+            recordRecent(query);
             onPlayFromList(results, selectedIdx);
             onClose();
           } else {
+            recordRecent(query);
             onSubmit();
           }
         }}
@@ -226,9 +266,18 @@
         {/if}
 
         {#if loading && results.length === 0 && suggestions.tracks.length === 0}
-          <div class="crate-empty">
-            <Disc3 size={22} class="spin" />
-            <span>Flipping through the stacks...</span>
+          <div class="sk-search-list" aria-label="Searching stacks">
+            {#each [0, 1, 2, 3, 4] as i (i)}
+              <div class="sk-search-row">
+                <span class="skeleton-shimmer sk-s-num"></span>
+                <span class="skeleton-shimmer sk-s-art"></span>
+                <div class="sk-s-meta">
+                  <span class="skeleton-shimmer sk-s-title"></span>
+                  <span class="skeleton-shimmer sk-s-sub"></span>
+                </div>
+                <span class="skeleton-shimmer sk-s-dur"></span>
+              </div>
+            {/each}
           </div>
         {:else if results.length > 0}
           <section class="deck-results-section">
@@ -259,6 +308,7 @@
                     type="button"
                     class="row-hit"
                     onclick={() => {
+                      recordRecent(query);
                       onPlayFromList(results, idx);
                       onClose();
                     }}
@@ -314,6 +364,45 @@
             </div>
           </section>
         {:else if !query.trim()}
+          {#if recentSearches.length > 0}
+            <section class="recent-section">
+              <header class="section-cap">
+                <span class="eyebrow mono">RECENT SEARCHES</span>
+                <button
+                  type="button"
+                  class="recent-clear mono"
+                  onclick={() => saveRecent([])}
+                >
+                  Clear
+                </button>
+              </header>
+              <div class="recent-chips">
+                {#each recentSearches as term (term)}
+                  <div class="recent-pill">
+                    <button
+                      type="button"
+                      class="recent-hit"
+                      onclick={() => {
+                        recordRecent(term);
+                        onPickTerm(term);
+                      }}
+                    >
+                      <Clock size={12} />
+                      <span>{term}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="recent-del"
+                      onclick={() => removeRecent(term)}
+                      aria-label={`Remove ${term}`}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            </section>
+          {/if}
           <div class="crate-empty idle">
             <p class="idle-lead">Start typing for instant YouTube Music pressings.</p>
             <div class="idle-keys mono">
@@ -777,6 +866,108 @@
 
   .idle-keys strong {
     color: var(--accent);
+  }
+
+  .recent-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+
+  .recent-clear {
+    font-size: 10.5px;
+    color: var(--deck-muted);
+    padding: 2px 6px;
+  }
+
+  .recent-clear:hover {
+    color: var(--accent);
+  }
+
+  .recent-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .recent-pill {
+    display: inline-flex;
+    align-items: center;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 999px;
+    padding: 3px 6px 3px 10px;
+    gap: 4px;
+  }
+
+  .recent-hit {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--deck-text);
+  }
+
+  .recent-del {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--deck-muted);
+  }
+
+  .recent-del:hover {
+    color: var(--accent);
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .sk-search-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .sk-search-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 10px;
+  }
+
+  .sk-s-num {
+    width: 18px;
+    height: 11px;
+  }
+
+  .sk-s-art {
+    width: 38px;
+    height: 38px;
+    border-radius: 6px;
+    flex-shrink: 0;
+  }
+
+  .sk-s-meta {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .sk-s-title {
+    width: 56%;
+    height: 13px;
+  }
+
+  .sk-s-sub {
+    width: 34%;
+    height: 10px;
+  }
+
+  .sk-s-dur {
+    width: 34px;
+    height: 11px;
   }
 
   .crate-finder :global(.spin) {

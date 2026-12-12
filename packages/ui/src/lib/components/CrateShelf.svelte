@@ -267,7 +267,29 @@
   {/if}
 
   {#if loading && tracks.length === 0}
-    <div class="crate-empty">Loading collection...</div>
+    {#if viewMode === "shelf"}
+      <div class="sk-shelf" aria-label="Loading collection">
+        <span class="skeleton-shimmer sk-cover"></span>
+        <span class="skeleton-shimmer sk-spine"></span>
+        <span class="skeleton-shimmer sk-spine"></span>
+        <span class="skeleton-shimmer sk-spine"></span>
+        <span class="skeleton-shimmer sk-spine"></span>
+      </div>
+    {:else}
+      <div class="sk-lib-list" aria-label="Loading collection">
+        {#each [0, 1, 2, 3, 4, 5] as i (i)}
+          <div class="sk-lib-row">
+            <span class="skeleton-shimmer sk-lib-num"></span>
+            <span class="skeleton-shimmer sk-lib-art"></span>
+            <div class="sk-lib-meta">
+              <span class="skeleton-shimmer sk-lib-title"></span>
+              <span class="skeleton-shimmer sk-lib-sub"></span>
+            </div>
+            <span class="skeleton-shimmer sk-lib-dur"></span>
+          </div>
+        {/each}
+      </div>
+    {/if}
   {:else if tracks.length === 0}
     <div class="crate-empty">
       {filter === "playlists"
@@ -1079,6 +1101,76 @@
     color: var(--deck-muted);
     min-width: 40px;
     text-align: right;
+  }
+
+  .sk-shelf {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 24px 8px;
+    overflow: hidden;
+  }
+
+  .sk-cover {
+    width: 196px;
+    height: 196px;
+    border-radius: 6px;
+    flex-shrink: 0;
+  }
+
+  .sk-spine {
+    width: 44px;
+    height: 196px;
+    border-radius: 6px;
+    flex-shrink: 0;
+  }
+
+  .sk-lib-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 0;
+  }
+
+  .sk-lib-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 10px;
+  }
+
+  .sk-lib-num {
+    width: 18px;
+    height: 11px;
+  }
+
+  .sk-lib-art {
+    width: 40px;
+    height: 40px;
+    border-radius: 6px;
+    flex-shrink: 0;
+  }
+
+  .sk-lib-meta {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .sk-lib-title {
+    width: 52%;
+    height: 13px;
+  }
+
+  .sk-lib-sub {
+    width: 32%;
+    height: 10px;
+  }
+
+  .sk-lib-dur {
+    width: 34px;
+    height: 11px;
   }
 
   @media (hover: none), (max-width: 720px) {

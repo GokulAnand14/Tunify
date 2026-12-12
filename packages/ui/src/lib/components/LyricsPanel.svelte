@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { Sparkles } from "lucide-svelte";
   import type { LyricsResult, Track } from "@tunify/shared-types";
   import { tunifyApi } from "../api";
@@ -18,8 +19,24 @@
   let aiNotes = $state("");
   let aiBusy = $state(false);
   let aiError = $state("");
+  let panelEl = $state<HTMLDivElement | null>(null);
   let linesEl = $state<HTMLDivElement | null>(null);
   let hoveringLines = $state(false);
+  let userScrolling = $state(false);
+  let userScrollTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function handleUserScrollInteraction() {
+    userScrolling = true;
+    if (userScrollTimer !== null) clearTimeout(userScrollTimer);
+    userScrollTimer = setTimeout(() => {
+      userScrolling = false;
+      userScrollTimer = null;
+    }, 2600);
+  }
+
+  onDestroy(() => {
+    if (userScrollTimer !== null) clearTimeout(userScrollTimer);
+  });
 
   let activeIndex = $derived.by(() => {
     if (!lyrics || lyrics.synced_lines.length === 0) return -1;
@@ -42,9 +59,14 @@
 
   $effect(() => {
     const idx = activeIndex;
-    if (idx < 0 || hoveringLines || !linesEl) return;
+    if (idx < 0 || hoveringLines || userScrolling || !linesEl || !panelEl) return;
     const row = linesEl.querySelector<HTMLElement>(`[data-line-idx="${idx}"]`);
-    row?.scrollIntoView({ block: "center", behavior: "smooth" });
+    if (!row) return;
+    const panelRect = panelEl.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    const delta = rowRect.top - panelRect.top - (panelEl.clientHeight / 2 - row.clientHeight / 2);
+    const targetTop = Math.max(0, panelEl.scrollTop + delta);
+    panelEl.scrollTo({ top: targetTop, behavior: "smooth" });
   });
 
   async function runLyricsAi() {
@@ -70,7 +92,14 @@
   }
 </script>
 
-<div class="lyrics-panel">
+<div
+  class="lyrics-panel"
+  role="region"
+  aria-label="Lyrics panel"
+  bind:this={panelEl}
+  ontouchstart={handleUserScrollInteraction}
+  onwheel={handleUserScrollInteraction}
+>
   {#if !track}
     <p class="empty">No track playing.</p>
   {:else if loading}
@@ -137,6 +166,7 @@
     gap: 12px;
     height: 100%;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 4px 6px 24px 2px;
   }
 

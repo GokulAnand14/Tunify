@@ -1,12 +1,26 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { AlignLeft, Disc3, Heart, Pause, Play, Radio } from "lucide-svelte";
+  import {
+    AlignLeft,
+    Disc3,
+    Heart,
+    Moon,
+    Pause,
+    Play,
+    Radio,
+    Repeat,
+    Repeat1,
+    Shuffle,
+    SkipBack,
+    SkipForward,
+  } from "lucide-svelte";
   import type { AudioLevel, LyricsResult, PlaybackState, Playlist, Track } from "@tunify/shared-types";
   import { formatArtists, formatDuration } from "../format";
   import { isTouchLayout } from "../platform";
   import DeckTrackList, { type DeckSource } from "./DeckTrackList.svelte";
   import LyricsPanel from "./LyricsPanel.svelte";
   import TrackArtwork from "./TrackArtwork.svelte";
+  import WaveformScrubber from "./WaveformScrubber.svelte";
 
   interface Props {
     playback: PlaybackState;
@@ -20,15 +34,27 @@
     lyricsLoading?: boolean;
     aiEnabled?: boolean;
     homeLoading?: boolean;
+    libraryBusy?: boolean;
+    sleepLabel?: string | null;
+    sleepActive?: boolean;
     onSelectSource: (src: DeckSource) => void;
     onPlayFromList: (tracks: Track[], index: number) => void;
     onTogglePlayPause: () => void;
+    onPrevious?: () => void;
+    onNext?: () => void;
+    onToggleShuffle?: () => void;
+    onCycleRepeat?: () => void;
     onSeek: (secs: number) => void;
     onEnqueue: (track: Track, playNext: boolean) => void;
+    onRemoveQueueItem?: (index: number) => void;
+    onMoveQueueItem?: (fromIndex: number, toIndex: number) => void;
+    onClearQueue?: () => void;
+    onSaveQueueAsPlaylist?: (name: string) => Promise<void> | void;
     onToggleLike: (track: Track) => void;
     onStartRadio: (track: Track) => void;
     onAddToPlaylist: (playlistId: string, track: Track) => void;
     onToggleLyrics: () => void;
+    onSelectSleepTimer?: (choice: number | "track" | "off") => void;
     onContextTrack?: (
       track: Track,
       list: Track[] | undefined,
@@ -50,15 +76,27 @@
     lyricsLoading = false,
     aiEnabled = false,
     homeLoading = false,
+    libraryBusy = false,
+    sleepLabel = null,
+    sleepActive = false,
     onSelectSource,
     onPlayFromList,
     onTogglePlayPause,
+    onPrevious,
+    onNext,
+    onToggleShuffle,
+    onCycleRepeat,
     onSeek,
     onEnqueue,
+    onRemoveQueueItem,
+    onMoveQueueItem,
+    onClearQueue,
+    onSaveQueueAsPlaylist,
     onToggleLike,
     onStartRadio,
     onAddToPlaylist,
     onToggleLyrics,
+    onSelectSleepTimer,
     onContextTrack,
   }: Props = $props();
 
@@ -77,6 +115,13 @@
   let isScrubbing = $state(false);
   let scrubSecs = $state(0);
   let hoverTipTimer: ReturnType<typeof setTimeout> | null = null;
+  let sleepMenuOpen = $state(false);
+  let heartBurst = $state(false);
+  let heartBurstTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastTapMs = 0;
+  let singleTapTimer: ReturnType<typeof setTimeout> | null = null;
+  let stageSwipeX = $state(0);
+  let stageTouchStart = { x: 0, y: 0, active: false };
 
   let vinylTooltipVisible = $derived(isScrubbing || hoverTipReady || isFocused);
 
@@ -238,6 +283,8 @@
       mq.removeEventListener("change", onMqChange);
       if (rafId !== null) cancelAnimationFrame(rafId);
       if (hoverTipTimer !== null) clearTimeout(hoverTipTimer);
+      if (heartBurstTimer !== null) clearTimeout(heartBurstTimer);
+      if (singleTapTimer !== null) clearTimeout(singleTapTimer);
     };
   });
 
@@ -337,7 +384,65 @@
       suppressNextClick = false;
       return;
     }
+    if (isTouchLayout() && track) {
+      const now = performance.now();
+      if (now - lastTapMs < 280) {
+        if (singleTapTimer !== null) {
+          clearTimeout(singleTapTimer);
+          singleTapTimer = null;
+        }
+        lastTapMs = 0;
+        onToggleLike(track);
+        heartBurst = true;
+        if (heartBurstTimer !== null) clearTimeout(heartBurstTimer);
+        heartBurstTimer = setTimeout(() => {
+          heartBurst = false;
+        }, 620);
+        return;
+      }
+      lastTapMs = now;
+      singleTapTimer = setTimeout(() => {
+        singleTapTimer = null;
+        onTogglePlayPause();
+      }, 240);
+      return;
+    }
     onTogglePlayPause();
+  }
+
+  function handleStageTouchStart(e: TouchEvent) {
+    if (!isTouchLayout() || lyricsOpen || e.touches.length !== 1) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest(".vinyl-platter, .bars-track, button, input")) {
+      stageTouchStart.active = false;
+      return;
+    }
+    const t = e.touches[0];
+    stageTouchStart = { x: t.clientX, y: t.clientY, active: true };
+    stageSwipeX = 0;
+  }
+
+  function handleStageTouchMove(e: TouchEvent) {
+    if (!stageTouchStart.active || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - stageTouchStart.x;
+    const dy = t.clientY - stageTouchStart.y;
+    if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      stageSwipeX = Math.max(-32, Math.min(32, dx * 0.32));
+    }
+  }
+
+  function handleStageTouchEnd(e: TouchEvent) {
+    if (!stageTouchStart.active) return;
+    stageTouchStart.active = false;
+    const touch = e.changedTouches[0];
+    const dx = touch ? touch.clientX - stageTouchStart.x : 0;
+    const dy = touch ? touch.clientY - stageTouchStart.y : 0;
+    stageSwipeX = 0;
+    if (Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+      if (dx < 0) onNext?.();
+      else onPrevious?.();
+    }
   }
 
   function clearHoverTipTimer() {
@@ -409,9 +514,14 @@
       {likedIds}
       {playlists}
       loading={homeLoading}
+      {libraryBusy}
       {onSelectSource}
       onPlayTrack={onPlayFromList}
       {onEnqueue}
+      {onRemoveQueueItem}
+      {onMoveQueueItem}
+      {onClearQueue}
+      {onSaveQueueAsPlaylist}
       {onToggleLike}
       {onStartRadio}
       {onAddToPlaylist}
@@ -419,12 +529,23 @@
     />
   </div>
 
-  <div class="right-stage">
+  <div
+    class="right-stage"
+    role="region"
+    aria-label="Now playing stage"
+    ontouchstart={handleStageTouchStart}
+    ontouchmove={handleStageTouchMove}
+    ontouchend={handleStageTouchEnd}
+  >
     <div class="stage-watermark" aria-hidden="true">
       {track ? formatArtists(track.artists).split(",")[0] : "TUNIFY"}
     </div>
 
-    <div class="stage-content" class:lyrics-mode={lyricsOpen && Boolean(track)}>
+    <div
+      class="stage-content"
+      class:lyrics-mode={lyricsOpen && Boolean(track)}
+      style={stageSwipeX !== 0 ? `transform: translateX(${stageSwipeX}px);` : undefined}
+    >
       {#if lyricsOpen && track}
         <div class="liner-header">
           <div class="liner-track">
@@ -570,8 +691,75 @@
             </button>
           {/if}
 
+          <div class="mobile-scrubber">
+            <WaveformScrubber
+              trackId={track.id}
+              positionSecs={playback.position_secs}
+              durationSecs={playback.duration_secs}
+              disabled={!track}
+              sponsorSegments={playback.stream_info?.sponsorblock_segments ?? []}
+              {onSeek}
+            />
+          </div>
+
+          <div class="mobile-transport-bar">
+            <button
+              type="button"
+              class="mt-btn"
+              class:active={playback.shuffle}
+              onclick={() => onToggleShuffle?.()}
+              aria-label="Toggle shuffle"
+              aria-pressed={playback.shuffle}
+            >
+              <Shuffle size={16} />
+            </button>
+            <button
+              type="button"
+              class="mt-btn"
+              onclick={() => onPrevious?.()}
+              aria-label="Previous track"
+            >
+              <SkipBack size={19} />
+            </button>
+            <button
+              type="button"
+              class="mt-play"
+              onclick={onTogglePlayPause}
+              aria-label={isPlaying ? "Pause" : "Play"}
+            >
+              {#if isLoading}
+                <Disc3 size={20} class="spin" />
+              {:else if isPlaying}
+                <Pause size={20} fill="currentColor" />
+              {:else}
+                <Play size={20} fill="currentColor" />
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="mt-btn"
+              onclick={() => onNext?.()}
+              aria-label="Next track"
+            >
+              <SkipForward size={19} />
+            </button>
+            <button
+              type="button"
+              class="mt-btn"
+              class:active={playback.repeat !== "off"}
+              onclick={() => onCycleRepeat?.()}
+              aria-label={`Repeat: ${playback.repeat}`}
+            >
+              {#if playback.repeat === "one"}
+                <Repeat1 size={16} />
+              {:else}
+                <Repeat size={16} />
+              {/if}
+            </button>
+          </div>
+
           <div class="stage-actions">
-            <button type="button" class="pill-main" onclick={onTogglePlayPause}>
+            <button type="button" class="pill-main desktop-only" onclick={onTogglePlayPause}>
               {#if isLoading}
                 <Disc3 size={15} class="spin" />
                 <span>Buffering</span>
@@ -593,7 +781,58 @@
                 <span>Lyrics</span>
               </button>
             {/if}
+            {#if onSelectSleepTimer}
+              <button
+                type="button"
+                class="pill-ghost sleep-btn"
+                class:sleep-lit={sleepActive}
+                onclick={() => (sleepMenuOpen = !sleepMenuOpen)}
+                aria-expanded={sleepMenuOpen}
+              >
+                <Moon size={13} />
+                <span>{sleepLabel ?? "Sleep"}</span>
+              </button>
+            {/if}
           </div>
+
+          {#if sleepMenuOpen && onSelectSleepTimer}
+            <div class="sleep-chips" role="group" aria-label="Sleep timer presets">
+              {#each [15, 30, 45, 60] as mins (mins)}
+                <button
+                  type="button"
+                  class="sleep-chip"
+                  onclick={() => {
+                    onSelectSleepTimer(mins);
+                    sleepMenuOpen = false;
+                  }}
+                >
+                  {mins}m
+                </button>
+              {/each}
+              <button
+                type="button"
+                class="sleep-chip"
+                onclick={() => {
+                  onSelectSleepTimer("track");
+                  sleepMenuOpen = false;
+                }}
+              >
+                End of track
+              </button>
+              {#if sleepActive}
+                <button
+                  type="button"
+                  class="sleep-chip off"
+                  onclick={() => {
+                    onSelectSleepTimer("off");
+                    sleepMenuOpen = false;
+                  }}
+                >
+                  Off
+                </button>
+              {/if}
+            </div>
+          {/if}
         {:else}
           <div class="editorial-head">
             <div class="title-block">
@@ -665,6 +904,12 @@
           <div class="spindle"></div>
         </div>
       </button>
+
+      {#if heartBurst}
+        <div class="heart-burst" aria-hidden="true">
+          <Heart size={40} fill="currentColor" />
+        </div>
+      {/if}
 
       <div class="vinyl-sheen" aria-hidden="true"></div>
 
@@ -766,6 +1011,7 @@
     color: var(--stage-text);
     min-width: 0;
     min-height: 0;
+    overflow: hidden;
     margin-left: -100px;
     clip-path: polygon(100px 0, 100% 0, 100% 100%, 0 100%);
     display: flex;
@@ -792,10 +1038,76 @@
     position: relative;
     z-index: 5;
     width: 100%;
+    min-width: 0;
     max-width: 440px;
     display: flex;
     flex-direction: column;
     gap: 18px;
+    transition: transform 140ms ease;
+  }
+
+  .mobile-scrubber,
+  .mobile-transport-bar {
+    display: none;
+  }
+
+  .sleep-btn.sleep-lit {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .sleep-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .sleep-chip {
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 6px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--stage-border);
+    color: var(--stage-text);
+    background: rgba(0, 0, 0, 0.08);
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+
+  .sleep-chip:hover {
+    border-color: var(--accent);
+  }
+
+  .sleep-chip.off {
+    color: var(--accent);
+    border-color: rgba(235, 50, 35, 0.45);
+  }
+
+  .heart-burst {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    color: var(--accent);
+    pointer-events: none;
+    z-index: 10;
+    filter: drop-shadow(0 6px 16px rgba(0, 0, 0, 0.55));
+    animation: heart-pop 620ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
+  @keyframes heart-pop {
+    0% {
+      opacity: 0;
+      transform: translate(-50%, -50%) scale(0.45);
+    }
+    32% {
+      opacity: 1;
+      transform: translate(-50%, -50%) scale(1.16);
+    }
+    100% {
+      opacity: 0;
+      transform: translate(-50%, -62%) scale(0.92);
+    }
   }
 
   .stage-content.lyrics-mode {
@@ -939,12 +1251,14 @@
     font-weight: 600;
     color: var(--stage-muted);
     letter-spacing: 0.02em;
+    overflow-wrap: anywhere;
   }
 
   .title-row {
     display: flex;
     align-items: center;
     gap: 10px;
+    min-width: 0;
   }
 
   h1 {
@@ -954,6 +1268,9 @@
     line-height: 1.15;
     letter-spacing: -0.015em;
     color: var(--stage-text);
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   .stage-heart {
@@ -1389,7 +1706,7 @@
     box-shadow: 0 0 calc(6px + var(--level, 0) * 10px + var(--peak, 0) * 8px) var(--accent);
   }
 
-  @media (max-width: 980px) {
+  @media (max-width: 900px) {
     .hide-touch {
       display: none;
     }
@@ -1399,13 +1716,14 @@
       flex-direction: column;
       overflow-y: auto;
       overflow-x: hidden;
+      overscroll-behavior-y: contain;
     }
 
     .right-stage {
       order: 1;
       margin-left: 0;
       clip-path: none;
-      padding: calc(256px + env(safe-area-inset-top, 0px)) 18px 22px;
+      padding: calc(314px + env(safe-area-inset-top, 0px)) 18px 22px;
       align-items: flex-start;
       justify-content: center;
       flex-shrink: 0;
@@ -1415,9 +1733,9 @@
       content: "";
       position: absolute;
       inset: 0 0 auto 0;
-      height: calc(168px + env(safe-area-inset-top, 0px));
+      height: calc(198px + env(safe-area-inset-top, 0px));
       background: var(--deck-bg);
-      clip-path: polygon(0 0, 100% 0, 100% 66%, 0 100%);
+      clip-path: polygon(0 0, 100% 0, 100% 62%, 0 100%);
       z-index: 1;
       pointer-events: none;
     }
@@ -1434,8 +1752,8 @@
     }
 
     .stage-content.lyrics-mode {
-      height: auto;
-      max-height: 430px;
+      height: min(380px, 52dvh);
+      max-height: 52dvh;
       padding-top: 0;
     }
 
@@ -1446,11 +1764,37 @@
     .platter-anchor {
       display: block;
       left: 50%;
-      top: calc(154px + env(safe-area-inset-top, 0px));
+      top: calc(184px + env(safe-area-inset-top, 0px));
       transform: translate(-50%, -50%);
-      width: 196px;
-      height: 196px;
+      width: 224px;
+      height: 224px;
       z-index: 7;
+    }
+
+    .vinyl-aura {
+      inset: -22px;
+      filter: blur(22px);
+    }
+
+    .vinyl-aura.active {
+      opacity: calc(0.18 + var(--bass, 0) * 0.4 + var(--level, 0) * 0.16);
+    }
+
+    .vinyl-platter {
+      box-shadow:
+        0 22px 46px rgba(0, 0, 0, 0.68),
+        0 0 0 2px rgba(255, 255, 255, 0.08),
+        0 0 0 8px rgba(8, 9, 12, 0.88),
+        0 0 0 9px rgba(255, 255, 255, 0.07),
+        inset 0 0 0 2px rgba(255, 255, 255, calc(0.08 + var(--peak, 0) * 0.14));
+    }
+
+    .vinyl-grooves {
+      inset: 10px;
+    }
+
+    .groove-active {
+      stroke-width: 1.85;
     }
 
     .pill-main,
@@ -1458,53 +1802,124 @@
       min-height: 40px;
     }
 
+    .desktop-only {
+      display: none;
+    }
+
+    .mobile-scrubber {
+      display: flex;
+      width: 100%;
+      padding: 2px 0;
+    }
+
+    .mobile-scrubber :global(.time) {
+      color: var(--stage-muted);
+    }
+
+    .mobile-scrubber :global(.bar) {
+      background: var(--stage-border);
+    }
+
+    .mobile-scrubber :global(.bar.played) {
+      background: var(--accent);
+    }
+
+    .mobile-transport-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 4px 2px;
+    }
+
+    .mt-btn {
+      width: 42px;
+      height: 42px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      color: var(--stage-text);
+      border: 1px solid var(--stage-border);
+      background: rgba(0, 0, 0, 0.06);
+      transition: transform 110ms ease, color 130ms ease, border-color 130ms ease;
+    }
+
+    .mt-btn:active {
+      transform: scale(0.92);
+    }
+
+    .mt-btn.active {
+      color: var(--accent);
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .mt-play {
+      width: 54px;
+      height: 54px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      background: var(--stage-btn-bg);
+      color: var(--stage-btn-text);
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.22);
+      transition: transform 110ms ease;
+    }
+
+    .mt-play:active {
+      transform: scale(0.94);
+    }
+
     .vinyl-label {
-      padding: 5px;
+      padding: 6px;
+      box-shadow:
+        0 0 0 3px #0c0d10,
+        0 0 calc(12px + var(--bass, 0) * 18px) rgba(0, 0, 0, 0.52);
     }
 
     .vinyl-label > :global(.art-box) {
-      width: 74px !important;
-      height: 74px !important;
+      width: 92px !important;
+      height: 92px !important;
     }
 
     .spindle {
-      width: 11px;
-      height: 11px;
+      width: 12px;
+      height: 12px;
     }
 
     .vinyl-hud {
-      bottom: -14px;
+      bottom: -16px;
       font-size: 10px;
       padding: 4px 10px;
     }
 
     .tonearm {
-      top: -30px;
-      right: -6px;
-      width: 62px;
-      height: 152px;
-      transform-origin: 38px 20px;
+      top: -24px;
+      right: -10px;
+      width: 66px;
+      height: 164px;
+      transform-origin: 40px 22px;
     }
 
     .arm-pivot {
       top: 6px;
-      left: 24px;
-      width: 24px;
-      height: 24px;
+      left: 25px;
+      width: 26px;
+      height: 26px;
     }
 
     .arm-rod {
-      top: 22px;
-      left: 33px;
+      top: 23px;
+      left: 35px;
       width: 5px;
-      height: 112px;
+      height: 122px;
     }
 
     .arm-headshell {
-      top: 122px;
+      top: 132px;
       left: 4px;
-      width: 20px;
-      height: 32px;
+      width: 21px;
+      height: 34px;
     }
 
     .left-chassis {

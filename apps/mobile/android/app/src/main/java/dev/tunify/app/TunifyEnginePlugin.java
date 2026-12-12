@@ -2,11 +2,9 @@ package dev.tunify.app;
 
 import android.Manifest;
 import android.content.ComponentName;
-import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.os.Build;
-import android.os.Bundle;
 import android.view.Window;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
@@ -26,16 +24,11 @@ public class TunifyEnginePlugin extends Plugin {
     private static final int REQ_NOTIFICATIONS = 4107;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private ListenableFuture<MediaController> controllerFuture;
-    private BotGuardWorker botGuardWorker;
 
     @Override
     public void load() {
         TunifyNative.setAppContext(getContext());
         ensureMediaController();
-        if (botGuardWorker == null) {
-            botGuardWorker = new BotGuardWorker(getContext());
-            TunifyNative.setBotGuardWorker(botGuardWorker);
-        }
     }
 
     private void ensureMediaController() {
@@ -75,26 +68,8 @@ public class TunifyEnginePlugin extends Plugin {
 
         executor.execute(() -> {
             try {
-                String dataDir = getContext().getFilesDir().getAbsolutePath();
-                String cacheDir = getContext().getCacheDir().getAbsolutePath();
-                String versionName = "0.1.0";
-                try {
-                    PackageInfo pi = getContext()
-                        .getPackageManager()
-                        .getPackageInfo(getContext().getPackageName(), 0);
-                    if (pi.versionName != null && !pi.versionName.isEmpty()) {
-                        versionName = pi.versionName;
-                    }
-                } catch (Throwable ignored) {
-                }
-
-                String json = TunifyNative.startEngine(dataDir, cacheDir, versionName);
-                JSObject result = new JSObject(json);
-                String proxyUrl = result.optString("proxyUrl", "");
-                if (!proxyUrl.isEmpty() && botGuardWorker != null) {
-                    botGuardWorker.start(proxyUrl);
-                }
-                call.resolve(result);
+                String json = TunifyNative.ensureEngineStarted(getContext());
+                call.resolve(new JSObject(json));
             } catch (Throwable err) {
                 String msg = err.getMessage();
                 call.reject(msg != null ? msg : "Failed to initialize Tunify Rust engine");
@@ -124,11 +99,6 @@ public class TunifyEnginePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        if (botGuardWorker != null) {
-            botGuardWorker.destroy();
-            TunifyNative.setBotGuardWorker(null);
-            botGuardWorker = null;
-        }
         if (controllerFuture != null) {
             MediaController.releaseFuture(controllerFuture);
             controllerFuture = null;

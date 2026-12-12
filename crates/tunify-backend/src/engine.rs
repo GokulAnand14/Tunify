@@ -132,6 +132,7 @@ pub struct TunifyEngine {
     pub incognito: AtomicBool,
     pub sponsor_skipped: AtomicU64,
     pub sabr_fallback_id: Mutex<Option<String>>,
+    pub pending_resume_seek: Mutex<Option<(String, f64)>>,
     pub app_version: String,
     pub audio: Arc<dyn AudioBackend>,
     pub sink: Arc<dyn BackendSink>,
@@ -181,13 +182,85 @@ impl TunifyEngine {
             incognito: AtomicBool::new(false),
             sponsor_skipped: AtomicU64::new(0),
             sabr_fallback_id: Mutex::new(None),
+            pending_resume_seek: Mutex::new(None),
             app_version,
             audio,
             sink,
         });
 
+        engine.restore_session_from_db();
         engine.spawn_position_ticker();
         Ok(engine)
+    }
+
+    fn restore_session_from_db(&self) {
+        let Ok(Some(sess)) = self.db.load_playback_session() else {
+            return;
+        };
+        if sess.queue.is_empty() {
+            return;
+        }
+        let (tracks, queue_index, current_track, repeat, shuffle) = {
+            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            q.restore(sess.queue, sess.queue_index, sess.shuffle, sess.repeat);
+            (
+                q.tracks().to_vec(),
+                q.current_index(),
+                q.current_track().cloned(),
+                q.repeat(),
+                q.shuffle(),
+            )
+        };
+        let duration_secs = current_track
+            .as_ref()
+            .map(|t| t.duration_secs as f64)
+            .unwrap_or(0.0);
+        let position_secs = if duration_secs > 0.0 {
+            sess.position_secs.clamp(0.0, duration_secs)
+        } else {
+            sess.position_secs.max(0.0)
+        };
+        let volume = sess.volume.clamp(0.0, 1.0);
+        self.audio.set_volume(volume);
+
+        let mut pb = self.playback.lock().expect("playback mutex poisoned");
+        pb.status = if current_track.is_some() {
+            PlaybackStatus::Paused
+        } else {
+            PlaybackStatus::Stopped
+        };
+        pb.current_track = current_track;
+        pb.stream_info = None;
+        pb.position_secs = position_secs;
+        pb.duration_secs = duration_secs;
+        pb.volume = volume;
+        pb.repeat = repeat;
+        pb.shuffle = shuffle;
+        pb.queue = tracks;
+        pb.queue_index = queue_index;
+        pb.error = None;
+    }
+
+    fn persist_session(&self) {
+        if self.is_incognito() {
+            return;
+        }
+        let session = {
+            let pb = self.playback.lock().expect("playback mutex poisoned");
+            if pb.queue.is_empty() {
+                None
+            } else {
+                Some(tunify_core::PersistedPlaybackSession {
+                    queue: pb.queue.clone(),
+                    queue_index: pb.queue_index,
+                    position_secs: pb.position_secs,
+                    repeat: pb.repeat,
+                    shuffle: pb.shuffle,
+                    volume: pb.volume,
+                })
+            }
+        };
+        let _ = self.db.save_playback_session(session.as_ref());
     }
 
     pub fn is_incognito(&self) -> bool {
@@ -207,6 +280,7 @@ impl TunifyEngine {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(350));
+            let mut tick_count: u64 = 0;
             loop {
                 interval.tick().await;
                 let is_playing = engine
@@ -219,6 +293,7 @@ impl TunifyEngine {
                     continue;
                 }
 
+                tick_count = tick_count.wrapping_add(1);
                 let pos = engine.audio.position_secs();
                 let skip_target = {
                     let mut pb = engine.playback.lock().expect("playback mutex poisoned");
@@ -239,6 +314,9 @@ impl TunifyEngine {
                         .lock()
                         .expect("playback mutex poisoned")
                         .position_secs = target_secs;
+                }
+                if tick_count % 28 == 0 {
+                    engine.persist_session();
                 }
                 engine.emit_playback();
             }
@@ -305,18 +383,36 @@ impl TunifyEngine {
             }
         }
 
+        let resume_secs = {
+            let mut guard = self
+                .pending_resume_seek
+                .lock()
+                .expect("pending resume seek mutex");
+            if guard.as_ref().map(|(id, _)| id.as_str()) == Some(track.id.as_str()) {
+                guard.take().map(|(_, s)| s)
+            } else {
+                None
+            }
+        }
+        .filter(|&s| s > 1.0 && (effective_duration <= 0.0 || s < effective_duration - 2.0));
+
+        if let Some(secs) = resume_secs {
+            self.audio.seek(secs);
+        }
+
         let snap = {
             let mut pb = self.playback.lock().expect("playback mutex poisoned");
             pb.status = PlaybackStatus::Playing;
             pb.current_track = Some(effective_track);
             pb.stream_info = Some(stream_info);
-            pb.position_secs = 0.0;
+            pb.position_secs = resume_secs.unwrap_or(0.0);
             pb.duration_secs = effective_duration;
             pb.queue = queue_snapshot;
             pb.queue_index = queue_index;
             pb.error = None;
             pb.clone()
         };
+        self.persist_session();
         self.emit_playback();
 
         if sponsorblock_enabled {
@@ -601,13 +697,22 @@ impl TunifyEngine {
     pub async fn handle_media_action(self: &Arc<Self>, action: &str) {
         match action {
             "play" => {
-                self.audio.play();
-                self.playback.lock().expect("pb mutex").status = PlaybackStatus::Playing;
-                self.emit_playback();
+                let needs_load = {
+                    let pb = self.playback.lock().expect("pb mutex");
+                    pb.status == PlaybackStatus::Paused && pb.stream_info.is_none()
+                };
+                if needs_load {
+                    let _ = self.toggle_play_pause().await;
+                } else {
+                    self.audio.play();
+                    self.playback.lock().expect("pb mutex").status = PlaybackStatus::Playing;
+                    self.emit_playback();
+                }
             }
             "pause" => {
                 self.audio.pause();
                 self.playback.lock().expect("pb mutex").status = PlaybackStatus::Paused;
+                self.persist_session();
                 self.emit_playback();
             }
             "toggle" => {
@@ -736,6 +841,10 @@ impl TunifyEngine {
         queue: Option<Vec<Track>>,
         start_index: Option<usize>,
     ) -> Result<PlaybackDispatch, String> {
+        *self
+            .pending_resume_seek
+            .lock()
+            .expect("pending resume seek mutex") = None;
         {
             let mut q = self.queue.lock().expect("queue mutex poisoned");
             if let Some(items) = queue {
@@ -772,6 +881,7 @@ impl TunifyEngine {
             pb.queue_index = idx;
             pb.clone()
         };
+        self.persist_session();
         self.emit_playback();
         Ok(snap)
     }
@@ -861,12 +971,30 @@ impl TunifyEngine {
         Ok(snap)
     }
 
-    pub async fn toggle_play_pause(&self) -> Result<PlaybackState, String> {
-        let current_status = self
-            .playback
-            .lock()
-            .expect("playback mutex poisoned")
-            .status;
+    pub async fn toggle_play_pause(self: &Arc<Self>) -> Result<PlaybackState, String> {
+        let (current_status, needs_load) = {
+            let pb = self.playback.lock().expect("playback mutex poisoned");
+            (
+                pb.status,
+                if pb.status == PlaybackStatus::Paused && pb.stream_info.is_none() {
+                    pb.current_track
+                        .as_ref()
+                        .map(|t| (t.clone(), pb.position_secs))
+                } else {
+                    None
+                },
+            )
+        };
+
+        if let Some((track, resume_pos)) = needs_load {
+            *self
+                .pending_resume_seek
+                .lock()
+                .expect("pending resume seek mutex") = Some((track.id.clone(), resume_pos));
+            let dispatch = self.play_track_internal(track, true).await?;
+            return Ok(dispatch.state);
+        }
+
         let snap = match current_status {
             PlaybackStatus::Playing => {
                 self.audio.pause();
@@ -886,15 +1014,26 @@ impl TunifyEngine {
                 .expect("playback mutex poisoned")
                 .clone(),
         };
+        if current_status == PlaybackStatus::Playing {
+            self.persist_session();
+        }
         self.emit_playback();
         Ok(snap)
     }
 
     pub async fn next_track(self: &Arc<Self>) -> Result<PlaybackDispatch, String> {
+        *self
+            .pending_resume_seek
+            .lock()
+            .expect("pending resume seek mutex") = None;
         self.advance_queue(true, false).await
     }
 
     pub async fn previous_track(self: &Arc<Self>) -> Result<PlaybackDispatch, String> {
+        *self
+            .pending_resume_seek
+            .lock()
+            .expect("pending resume seek mutex") = None;
         let prev = {
             let mut q = self.queue.lock().expect("queue mutex poisoned");
             q.previous().cloned()
@@ -918,12 +1057,22 @@ impl TunifyEngine {
     }
 
     pub async fn seek_to(&self, position_secs: f64) -> Result<PlaybackState, String> {
-        self.audio.seek(position_secs);
+        let clamped = position_secs.max(0.0);
+        let has_stream = self
+            .playback
+            .lock()
+            .expect("playback mutex poisoned")
+            .stream_info
+            .is_some();
+        if has_stream {
+            self.audio.seek(clamped);
+        }
         let snap = {
             let mut pb = self.playback.lock().expect("playback mutex poisoned");
-            pb.position_secs = position_secs.max(0.0);
+            pb.position_secs = clamped;
             pb.clone()
         };
+        self.persist_session();
         self.emit_playback();
         Ok(snap)
     }
@@ -936,6 +1085,7 @@ impl TunifyEngine {
             pb.volume = clamped;
             pb.clone()
         };
+        self.persist_session();
         self.emit_playback();
         Ok(snap)
     }
@@ -953,6 +1103,7 @@ impl TunifyEngine {
             pb.queue_index = idx;
             pb.clone()
         };
+        self.persist_session();
         self.emit_playback();
         Ok(snap)
     }
@@ -968,6 +1119,7 @@ impl TunifyEngine {
             pb.repeat = repeat;
             pb.clone()
         };
+        self.persist_session();
         self.emit_playback();
         Ok(snap)
     }
@@ -992,6 +1144,7 @@ impl TunifyEngine {
             pb.queue_index = idx;
             pb.clone()
         };
+        self.persist_session();
         self.emit_playback();
         Ok(snap)
     }
@@ -1008,6 +1161,55 @@ impl TunifyEngine {
             pb.queue_index = idx;
             pb.clone()
         };
+        self.persist_session();
+        self.emit_playback();
+        Ok(snap)
+    }
+
+    pub async fn move_queue_item(
+        &self,
+        from_index: usize,
+        to_index: usize,
+    ) -> Result<PlaybackState, String> {
+        let (tracks, idx) = {
+            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            q.move_track(from_index, to_index);
+            (q.tracks().to_vec(), q.current_index())
+        };
+        let snap = {
+            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            pb.queue = tracks;
+            pb.queue_index = idx;
+            pb.clone()
+        };
+        self.persist_session();
+        self.emit_playback();
+        Ok(snap)
+    }
+
+    pub async fn clear_queue(&self) -> Result<PlaybackState, String> {
+        *self
+            .pending_resume_seek
+            .lock()
+            .expect("pending resume seek mutex") = None;
+        self.audio.stop();
+        {
+            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            q.clear();
+        }
+        let snap = {
+            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            pb.status = PlaybackStatus::Stopped;
+            pb.current_track = None;
+            pb.stream_info = None;
+            pb.position_secs = 0.0;
+            pb.duration_secs = 0.0;
+            pb.queue.clear();
+            pb.queue_index = None;
+            pb.error = None;
+            pb.clone()
+        };
+        self.persist_session();
         self.emit_playback();
         Ok(snap)
     }
@@ -1218,6 +1420,10 @@ impl TunifyEngine {
     }
 
     pub async fn factory_reset_app(&self) -> Result<(AppSettings, PlaybackState), String> {
+        *self
+            .pending_resume_seek
+            .lock()
+            .expect("pending resume seek mutex") = None;
         self.audio.stop();
         {
             let mut q = self.queue.lock().expect("queue mutex poisoned");

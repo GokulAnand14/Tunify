@@ -165,7 +165,6 @@ export function createCapacitorTransport(): TunifyTransport {
       const color = THEME_BAR_COLORS[theme] ?? "#121316";
       try {
         await StatusBar.setStyle({ style: Style.Dark });
-        await StatusBar.setBackgroundColor({ color });
       } catch {
         // ignore status bar unavailable
       }

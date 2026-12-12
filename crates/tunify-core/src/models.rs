@@ -246,3 +246,14 @@ pub struct LibraryExport {
     pub liked_tracks: Vec<Track>,
     pub playlists: Vec<PlaylistDetail>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedPlaybackSession {
+    pub queue: Vec<Track>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_index: Option<usize>,
+    pub position_secs: f64,
+    pub repeat: RepeatMode,
+    pub shuffle: bool,
+    pub volume: f32,
+}

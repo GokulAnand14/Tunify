@@ -2,8 +2,10 @@ package dev.tunify.app;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.os.Handler;
 import android.os.Looper;
+import org.json.JSONObject;
 
 public final class TunifyNative {
     static {
@@ -11,9 +13,11 @@ public final class TunifyNative {
     }
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final Object ENGINE_LOCK = new Object();
     private static volatile TunifyMediaService activeService;
     private static volatile BotGuardWorker botGuardWorker;
     private static volatile Context appContext;
+    private static volatile String cachedEngineJson;
     private static volatile String pendingDirectiveJson;
     private static volatile String pendingMetadataJson;
 
@@ -57,11 +61,53 @@ public final class TunifyNative {
     private TunifyNative() {}
 
     public static void setAppContext(Context context) {
-        appContext = context.getApplicationContext();
+        if (context != null && appContext == null) {
+            appContext = context.getApplicationContext();
+        }
     }
 
     public static void setBotGuardWorker(BotGuardWorker worker) {
         botGuardWorker = worker;
+    }
+
+    public static String ensureEngineStarted(Context context) {
+        setAppContext(context);
+        String existing = cachedEngineJson;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (ENGINE_LOCK) {
+            if (cachedEngineJson != null) {
+                return cachedEngineJson;
+            }
+            Context ctx = appContext != null ? appContext : context.getApplicationContext();
+            String dataDir = ctx.getFilesDir().getAbsolutePath();
+            String cacheDir = ctx.getCacheDir().getAbsolutePath();
+            String versionName = "0.1.0";
+            try {
+                PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+                if (pi.versionName != null && !pi.versionName.isEmpty()) {
+                    versionName = pi.versionName;
+                }
+            } catch (Throwable ignored) {
+            }
+
+            if (botGuardWorker == null) {
+                botGuardWorker = new BotGuardWorker(ctx);
+            }
+
+            String json = nativeStartEngine(dataDir, cacheDir, versionName, BRIDGE_CALLBACK);
+            cachedEngineJson = json;
+            try {
+                JSONObject obj = new JSONObject(json);
+                String proxyUrl = obj.optString("proxyUrl", "");
+                if (!proxyUrl.isEmpty() && botGuardWorker != null) {
+                    botGuardWorker.start(proxyUrl);
+                }
+            } catch (Throwable ignored) {
+            }
+            return json;
+        }
     }
 
     public static void attachService(TunifyMediaService service) {
@@ -123,4 +169,24 @@ public final class TunifyNative {
         String payloadJson,
         String error
     );
+
+    public static native String nativeGetLibrarySnapshotJson();
+
+    public static native String nativeGetHomeTracksJson();
+
+    public static native String nativeGetPlaylistDetailJson(String playlistId);
+
+    public static native String nativeSearchTracksJson(String query);
+
+    public static native String nativePlayMediaItem(String mediaId, String searchQuery);
+
+    public static native String nativeJumpQueueIndex(int index);
+
+    public static native boolean nativeToggleLikeCurrent();
+
+    public static native boolean nativeToggleShuffle();
+
+    public static native String nativeCycleRepeat();
+
+    public static native boolean nativeStartCurrentTrackRadio();
 }

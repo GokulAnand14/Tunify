@@ -338,6 +338,20 @@ async fn remove_from_queue(
 }
 
 #[tauri::command]
+async fn move_queue_item(
+    state: State<'_, SharedEngine>,
+    from_index: usize,
+    to_index: usize,
+) -> Result<PlaybackState, String> {
+    state.move_queue_item(from_index, to_index).await
+}
+
+#[tauri::command]
+async fn clear_queue(state: State<'_, SharedEngine>) -> Result<PlaybackState, String> {
+    state.clear_queue().await
+}
+
+#[tauri::command]
 async fn get_playback_state(state: State<'_, SharedEngine>) -> Result<PlaybackState, String> {
     Ok(state.get_playback_state())
 }
@@ -698,6 +712,8 @@ pub fn run() {
             cycle_repeat,
             enqueue_track,
             remove_from_queue,
+            move_queue_item,
+            clear_queue,
             get_playback_state,
             set_incognito_mode,
             mobile_sync_audio,

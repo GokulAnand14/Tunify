@@ -1,0 +1,174 @@
+:root,
+[data-deck-theme="paper"] {
+  --deck-bg: #121316;
+  --deck-surface: #181a1f;
+  --deck-surface-hi: #21242b;
+  --deck-border: rgba(242, 239, 233, 0.1);
+  --deck-border-strong: rgba(242, 239, 233, 0.2);
+  --deck-text: #f2efe9;
+  --deck-muted: #8a909b;
+
+  --stage-bg: #e5dec9;
+  --stage-bg-deep: #d6ceb6;
+  --stage-card: rgba(255, 255, 255, 0.42);
+  --stage-card-hover: rgba(255, 255, 255, 0.68);
+  --stage-text: #141518;
+  --stage-muted: #5c584d;
+  --stage-border: rgba(20, 21, 24, 0.14);
+  --stage-border-strong: rgba(20, 21, 24, 0.28);
+  --stage-btn-bg: #141518;
+  --stage-btn-text: #f2efe9;
+  --stage-watermark: rgba(20, 21, 24, 0.055);
+  --stage-tick: rgba(20, 21, 24, 0.18);
+  --vignette: radial-gradient(ellipse 72% 76% at 58% 50%, transparent 48%, rgba(14, 15, 18, 0.34) 100%);
+
+  --accent: #eb3223;
+  --accent-hover: #ff4738;
+  --accent-soft: rgba(235, 50, 35, 0.14);
+  --signal-ok: #16a34a;
+  --signal-ok-soft: rgba(22, 163, 74, 0.14);
+}
+
+[data-deck-theme="noir"] {
+  --deck-bg: #0c0d10;
+  --deck-surface: #14161b;
+  --deck-surface-hi: #1d2027;
+  --deck-border: rgba(242, 239, 233, 0.09);
+  --deck-border-strong: rgba(242, 239, 233, 0.18);
+  --deck-text: #f2efe9;
+  --deck-muted: #858b96;
+
+  --stage-bg: #16181e;
+  --stage-bg-deep: #101216;
+  --stage-card: rgba(255, 255, 255, 0.035);
+  --stage-card-hover: rgba(255, 255, 255, 0.07);
+  --stage-text: #f2efe9;
+  --stage-muted: #8d929d;
+  --stage-border: rgba(242, 239, 233, 0.11);
+  --stage-border-strong: rgba(242, 239, 233, 0.24);
+  --stage-btn-bg: #f2efe9;
+  --stage-btn-text: #101114;
+  --stage-watermark: rgba(242, 239, 233, 0.038);
+  --stage-tick: rgba(242, 239, 233, 0.16);
+  --vignette: radial-gradient(ellipse 72% 76% at 58% 50%, transparent 44%, rgba(0, 0, 0, 0.56) 100%);
+
+  --accent: #eb3223;
+  --accent-hover: #ff4738;
+  --accent-soft: rgba(235, 50, 35, 0.16);
+  --signal-ok: #22c55e;
+  --signal-ok-soft: rgba(34, 197, 94, 0.14);
+}
+
+[data-deck-theme="crimson"] {
+  --deck-bg: #121316;
+  --deck-surface: #181a1f;
+  --deck-surface-hi: #22252d;
+  --deck-border: rgba(242, 239, 233, 0.1);
+  --deck-border-strong: rgba(242, 239, 233, 0.2);
+  --deck-text: #f4f1ea;
+  --deck-muted: #8a909b;
+
+  --stage-bg: #eb2d1e;
+  --stage-bg-deep: #c92014;
+  --stage-card: rgba(16, 17, 20, 0.16);
+  --stage-card-hover: rgba(16, 17, 20, 0.26);
+  --stage-text: #ffffff;
+  --stage-muted: rgba(255, 255, 255, 0.8);
+  --stage-border: rgba(255, 255, 255, 0.24);
+  --stage-border-strong: rgba(255, 255, 255, 0.44);
+  --stage-btn-bg: #ffffff;
+  --stage-btn-text: #141518;
+  --stage-watermark: rgba(0, 0, 0, 0.1);
+  --stage-tick: rgba(255, 255, 255, 0.26);
+  --vignette: radial-gradient(ellipse 72% 76% at 58% 50%, transparent 46%, rgba(18, 4, 4, 0.44) 100%);
+
+  --accent: #141518;
+  --accent-hover: #24262b;
+  --accent-soft: rgba(20, 21, 24, 0.18);
+  --signal-ok: #ffffff;
+  --signal-ok-soft: rgba(255, 255, 255, 0.18);
+}
+
+:root {
+  --font-display: "Space Grotesk", "Bahnschrift", "DIN Alternate", sans-serif;
+  --font-sans: "Inter", "Segoe UI Variable Text", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: auto;
+  background: var(--deck-bg);
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  background: var(--stage-bg);
+  color: var(--stage-text);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+  transition: background-color 320ms ease, color 320ms ease;
+}
+
+button {
+  background: none;
+  border: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  padding: 0;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+:focus {
+  outline: none;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--deck-bg);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(242, 239, 233, 0.22);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

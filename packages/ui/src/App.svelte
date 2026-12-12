@@ -60,7 +60,21 @@
   type NavTab = "deck" | "library" | "ai" | "inspector" | "settings";
 
   const THEME_STORAGE_KEY = "tunify.deckTheme";
+  const TAB_STORAGE_KEY = "tunify.activeTab";
+  const CRATE_FILTER_KEY = "tunify.crateFilter";
   const SKIPPED_UPDATE_KEY = "tunify.skippedUpdateVersion";
+
+  type SleepTimerState =
+    | { kind: "off" }
+    | { kind: "timer"; endsAtMs: number }
+    | { kind: "end_of_track" };
+
+  interface ToastState {
+    id: number;
+    message: string;
+    actionLabel?: string;
+    onAction?: () => void;
+  }
 
   let activeTab = $state<NavTab>("deck");
   let deckTheme = $state<DeckTheme>("paper");
@@ -69,6 +83,19 @@
   let crateFilter = $state<CrateFilter>("charts");
   let searchOpen = $state(false);
   let contextMenu = $state<ContextMenuState>(null);
+
+  let toast = $state<ToastState | null>(null);
+  let toastSeq = 0;
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let sleepTimer = $state<SleepTimerState>({ kind: "off" });
+  let sleepRemainingSecs = $state(0);
+  let sleepTrackId = $state<string | undefined>(undefined);
+
+  let miniDismissed = $state(false);
+  let miniDragX = $state(0);
+  let lastSeenTrackId = $state<string | undefined>(undefined);
+  let miniTouchStart = { x: 0, y: 0, active: false };
 
   let playback = $state<PlaybackState>({
     status: "stopped",
@@ -127,6 +154,61 @@
 
   let likedIds = $derived(new Set(likedTracks.map((t) => t.id)));
 
+  let sleepLabel = $derived.by(() => {
+    if (sleepTimer.kind === "off") return null;
+    if (sleepTimer.kind === "end_of_track") return "End of track";
+    const mins = Math.floor(sleepRemainingSecs / 60);
+    const secs = sleepRemainingSecs % 60;
+    return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  });
+
+  function showToast(
+    message: string,
+    opts?: { actionLabel?: string; onAction?: () => void; durationMs?: number },
+  ) {
+    if (toastTimer) clearTimeout(toastTimer);
+    const id = ++toastSeq;
+    toast = {
+      id,
+      message,
+      actionLabel: opts?.actionLabel,
+      onAction: opts?.onAction,
+    };
+    toastTimer = setTimeout(() => {
+      if (toast?.id === id) toast = null;
+    }, opts?.durationMs ?? 3800);
+  }
+
+  function dismissToast() {
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    toast = null;
+  }
+
+  function setSleepTimer(choice: number | "track" | "off") {
+    getTunifyTransport().triggerHaptic?.("selection");
+    if (choice === "off") {
+      sleepTimer = { kind: "off" };
+      sleepRemainingSecs = 0;
+      sleepTrackId = undefined;
+      showToast("Sleep timer turned off");
+      return;
+    }
+    if (choice === "track") {
+      sleepTimer = { kind: "end_of_track" };
+      sleepTrackId = playback.current_track?.id;
+      showToast("Stopping after current track");
+      return;
+    }
+    const endsAtMs = Date.now() + choice * 60_000;
+    sleepTimer = { kind: "timer", endsAtMs };
+    sleepRemainingSecs = choice * 60;
+    sleepTrackId = undefined;
+    showToast(`Sleep timer set for ${choice}m`);
+  }
+
   let deckTracks = $derived.by(() => {
     if (deckSource === "queue") return dedupeTracks(playback.queue);
     if (deckSource === "charts") return dedupeTracks(homeCharts);
@@ -162,11 +244,97 @@
     void getTunifyTransport().onThemeChange?.(deckTheme);
   });
 
+  $effect(() => {
+    try {
+      localStorage.setItem(TAB_STORAGE_KEY, activeTab);
+    } catch {
+      // ignore
+    }
+  });
+
+  $effect(() => {
+    try {
+      localStorage.setItem(CRATE_FILTER_KEY, crateFilter);
+    } catch {
+      // ignore
+    }
+  });
+
+  $effect(() => {
+    const curId = playback.current_track?.id;
+    if (curId && curId !== lastSeenTrackId) {
+      if (lastSeenTrackId !== undefined && playback.status === "playing") {
+        miniDismissed = false;
+      }
+      lastSeenTrackId = curId;
+    }
+  });
+
+  $effect(() => {
+    if (sleepTimer.kind !== "timer") return;
+    const endsAt = sleepTimer.endsAtMs;
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+      sleepRemainingSecs = rem;
+      if (rem <= 0) {
+        sleepTimer = { kind: "off" };
+        if (playback.status === "playing") {
+          void tunifyApi.togglePlayPause().then((s) => (playback = s));
+        }
+        getTunifyTransport().triggerHaptic?.("medium");
+        showToast("Sleep timer paused playback");
+      }
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  });
+
+  $effect(() => {
+    if (sleepTimer.kind !== "end_of_track") return;
+    const curId = playback.current_track?.id;
+    if (!sleepTrackId && curId) {
+      sleepTrackId = curId;
+      return;
+    }
+    if (
+      (sleepTrackId && curId && curId !== sleepTrackId) ||
+      playback.status === "stopped"
+    ) {
+      sleepTimer = { kind: "off" };
+      sleepTrackId = undefined;
+      if (playback.status === "playing" || playback.status === "loading") {
+        void tunifyApi.togglePlayPause().then((s) => (playback = s));
+      }
+      getTunifyTransport().triggerHaptic?.("medium");
+      showToast("Stopped after track");
+    }
+  });
+
   onMount(() => {
     try {
       const savedTheme = localStorage.getItem(THEME_STORAGE_KEY) as DeckTheme | null;
       if (savedTheme === "paper" || savedTheme === "crimson" || savedTheme === "noir") {
         deckTheme = savedTheme;
+      }
+      const savedTab = localStorage.getItem(TAB_STORAGE_KEY) as NavTab | null;
+      if (
+        savedTab === "deck" ||
+        savedTab === "library" ||
+        savedTab === "ai" ||
+        savedTab === "inspector" ||
+        savedTab === "settings"
+      ) {
+        activeTab = savedTab;
+      }
+      const savedCrate = localStorage.getItem(CRATE_FILTER_KEY) as CrateFilter | null;
+      if (
+        savedCrate === "charts" ||
+        savedCrate === "liked" ||
+        savedCrate === "history" ||
+        savedCrate === "playlists"
+      ) {
+        crateFilter = savedCrate;
       }
     } catch {
       // ignore
@@ -230,6 +398,11 @@
         ]);
         playback = pb;
         settings = cfg;
+        if (activeTab === "ai" && !cfg.ai_enabled) {
+          activeTab = "deck";
+        } else if (activeTab === "inspector") {
+          void refreshInspector();
+        }
         likedTracks = liked;
         playlists = pls;
         historyTracks = hist;
@@ -339,6 +512,7 @@
       if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
       if (suggestDebounceTimer) clearTimeout(suggestDebounceTimer);
       if (prefetchTimer) clearTimeout(prefetchTimer);
+      if (toastTimer) clearTimeout(toastTimer);
     };
   });
 
@@ -594,9 +768,193 @@
     try {
       await tunifyApi.toggleLike(track);
       likedTracks = await tunifyApi.listLikedTracks();
+      showToast(wasLiked ? "Removed from Liked" : "Added to Liked", {
+        actionLabel: "Undo",
+        onAction: () => void handleToggleLike(track),
+      });
     } catch (e) {
       likedTracks = await tunifyApi.listLikedTracks().catch(() => likedTracks);
       globalError = String(e);
+    }
+  }
+
+  async function handleTogglePlayPause() {
+    getTunifyTransport().triggerHaptic?.("medium");
+    if (playback.status === "stopped" && !playback.current_track && deckTracks.length > 0) {
+      await playFromList(deckTracks, 0);
+      return;
+    }
+    try {
+      playback = await tunifyApi.togglePlayPause();
+    } catch (e) {
+      globalError = String(e);
+    }
+  }
+
+  async function handleToggleShuffle() {
+    getTunifyTransport().triggerHaptic?.("selection");
+    try {
+      playback = await tunifyApi.toggleShuffle();
+    } catch (e) {
+      globalError = String(e);
+    }
+  }
+
+  async function handleCycleRepeat() {
+    getTunifyTransport().triggerHaptic?.("selection");
+    try {
+      playback = await tunifyApi.cycleRepeat();
+    } catch (e) {
+      globalError = String(e);
+    }
+  }
+
+  async function handleEnqueueTrack(track: Track, playNext: boolean) {
+    getTunifyTransport().triggerHaptic?.("selection");
+    try {
+      playback = await tunifyApi.enqueueTrack(track, playNext);
+      showToast(playNext ? "Playing next in queue" : "Added to queue");
+    } catch (e) {
+      globalError = String(e);
+    }
+  }
+
+  async function handleAddToPlaylist(playlistId: string, track: Track) {
+    getTunifyTransport().triggerHaptic?.("selection");
+    try {
+      await tunifyApi.addTrackToPlaylist(playlistId, track);
+      await refreshLibrary();
+      const plName = playlists.find((p) => p.id === playlistId)?.name ?? "playlist";
+      showToast(`Added to ${plName}`);
+    } catch (e) {
+      globalError = String(e);
+    }
+  }
+
+  async function handleRemovePlaylistTrack(playlistId: string, pos: number) {
+    const removed =
+      selectedPlaylist?.playlist.id === playlistId
+        ? selectedPlaylist.tracks[pos]
+        : undefined;
+    try {
+      await tunifyApi.removeTrackFromPlaylist(playlistId, pos);
+      await refreshLibrary();
+      showToast("Removed from playlist", {
+        actionLabel: removed ? "Undo" : undefined,
+        onAction: removed
+          ? () => {
+              void tunifyApi
+                .addTrackToPlaylist(playlistId, removed)
+                .then(refreshLibrary)
+                .catch((err) => (globalError = String(err)));
+            }
+          : undefined,
+      });
+    } catch (e) {
+      globalError = String(e);
+    }
+  }
+
+  async function handleRemoveFromQueue(index: number) {
+    const removed = playback.queue[index];
+    getTunifyTransport().triggerHaptic?.("selection");
+    try {
+      playback = await tunifyApi.removeFromQueue(index);
+      showToast("Removed from queue", {
+        actionLabel: removed ? "Undo" : undefined,
+        onAction: removed
+          ? () => {
+              void tunifyApi
+                .enqueueTrack(removed, false)
+                .then((s) => (playback = s))
+                .catch((err) => (globalError = String(err)));
+            }
+          : undefined,
+      });
+    } catch (e) {
+      globalError = String(e);
+    }
+  }
+
+  async function handleMoveQueueItem(fromIndex: number, toIndex: number) {
+    getTunifyTransport().triggerHaptic?.("selection");
+    try {
+      playback = await tunifyApi.moveQueueItem(fromIndex, toIndex);
+    } catch (e) {
+      globalError = String(e);
+    }
+  }
+
+  async function handleClearQueue() {
+    const snapshotQueue = [...playback.queue];
+    getTunifyTransport().triggerHaptic?.("medium");
+    try {
+      playback = await tunifyApi.clearQueue();
+      showToast("Queue cleared", {
+        actionLabel: snapshotQueue.length > 0 ? "Undo" : undefined,
+        onAction:
+          snapshotQueue.length > 0
+            ? () => {
+                void (async () => {
+                  for (const t of snapshotQueue) {
+                    playback = await tunifyApi.enqueueTrack(t, false);
+                  }
+                })().catch((err) => (globalError = String(err)));
+              }
+            : undefined,
+      });
+    } catch (e) {
+      globalError = String(e);
+    }
+  }
+
+  async function handleSaveQueueAsPlaylist(name: string) {
+    const trimmed = name.trim();
+    if (!trimmed || playback.queue.length === 0) return;
+    libraryBusy = true;
+    try {
+      const created = await tunifyApi.createPlaylist(trimmed, "Saved from active queue");
+      for (const t of playback.queue) {
+        await tunifyApi.addTrackToPlaylist(created.id, t);
+      }
+      await refreshLibrary();
+      getTunifyTransport().triggerHaptic?.("medium");
+      showToast(`Saved ${playback.queue.length} tracks to ${created.name}`);
+    } catch (e) {
+      globalError = String(e);
+    } finally {
+      libraryBusy = false;
+    }
+  }
+
+  function handleMiniTouchStart(e: TouchEvent) {
+    if (!isTouchLayout() || activeTab === "deck" || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    miniTouchStart = { x: t.clientX, y: t.clientY, active: true };
+    miniDragX = 0;
+  }
+
+  function handleMiniTouchMove(e: TouchEvent) {
+    if (!miniTouchStart.active || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - miniTouchStart.x;
+    const dy = t.clientY - miniTouchStart.y;
+    if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 8) {
+      miniDragX = Math.max(-140, Math.min(140, dx));
+    }
+  }
+
+  function handleMiniTouchEnd(e: TouchEvent) {
+    if (!miniTouchStart.active) return;
+    miniTouchStart.active = false;
+    const touch = e.changedTouches[0];
+    const dx = touch ? touch.clientX - miniTouchStart.x : miniDragX;
+    const dy = touch ? touch.clientY - miniTouchStart.y : 0;
+    miniDragX = 0;
+    if (Math.abs(dx) > 74 || dy > 44) {
+      miniDismissed = true;
+      getTunifyTransport().triggerHaptic?.("light");
+      showToast("Mini-player hidden · Audio still playing");
     }
   }
 
@@ -808,16 +1166,33 @@
         {lyricsLoading}
         aiEnabled={settings.ai_enabled}
         {homeLoading}
-        onSelectSource={(s) => (deckSource = s)}
+        {libraryBusy}
+        {sleepLabel}
+        sleepActive={sleepTimer.kind !== "off"}
+        onSelectSource={(s) => {
+          getTunifyTransport().triggerHaptic?.("selection");
+          deckSource = s;
+        }}
         onPlayFromList={playFromList}
-        onTogglePlayPause={() => tunifyApi.togglePlayPause().then((s) => (playback = s))}
+        onTogglePlayPause={handleTogglePlayPause}
+        onPrevious={handlePreviousTrack}
+        onNext={handleNextTrack}
+        onToggleShuffle={handleToggleShuffle}
+        onCycleRepeat={handleCycleRepeat}
         onSeek={(secs: number) => tunifyApi.seekTo(secs).then((s) => (playback = s))}
-        onEnqueue={(t, next) => tunifyApi.enqueueTrack(t, next).then((s) => (playback = s))}
+        onEnqueue={handleEnqueueTrack}
+        onRemoveQueueItem={handleRemoveFromQueue}
+        onMoveQueueItem={handleMoveQueueItem}
+        onClearQueue={handleClearQueue}
+        onSaveQueueAsPlaylist={handleSaveQueueAsPlaylist}
         onToggleLike={handleToggleLike}
         onStartRadio={handleStartRadio}
-        onAddToPlaylist={(pid, t) =>
-          tunifyApi.addTrackToPlaylist(pid, t).then(refreshLibrary)}
-        onToggleLyrics={() => (deckLyricsOpen = !deckLyricsOpen)}
+        onAddToPlaylist={handleAddToPlaylist}
+        onToggleLyrics={() => {
+          getTunifyTransport().triggerHaptic?.("selection");
+          deckLyricsOpen = !deckLyricsOpen;
+        }}
+        onSelectSleepTimer={setSleepTimer}
         onContextTrack={openTrackContext}
       />
     {:else if activeTab === "library"}
@@ -840,11 +1215,9 @@
           await tunifyApi.deletePlaylist(pid);
           if (selectedPlaylist?.playlist.id === pid) selectedPlaylist = null;
           await refreshLibrary();
+          showToast("Playlist deleted");
         }}
-        onRemovePlaylistTrack={async (pid, pos) => {
-          await tunifyApi.removeTrackFromPlaylist(pid, pos);
-          await refreshLibrary();
-        }}
+        onRemovePlaylistTrack={handleRemovePlaylistTrack}
         onPlayFromList={playFromList}
         onToggleLike={handleToggleLike}
         onStartRadio={handleStartRadio}
@@ -920,7 +1293,17 @@
     {/if}
   </main>
 
-  <footer class="analog-console">
+  <footer
+    class="analog-console"
+    class:deck-hidden-sm={activeTab === "deck"}
+    class:mini-dismissed={miniDismissed && activeTab !== "deck"}
+    style={miniDragX !== 0
+      ? `transform: translateX(${miniDragX}px); opacity: ${Math.max(0.35, 1 - Math.abs(miniDragX) / 160)};`
+      : undefined}
+    ontouchstart={handleMiniTouchStart}
+    ontouchmove={handleMiniTouchMove}
+    ontouchend={handleMiniTouchEnd}
+  >
     <div class="console-left">
       <button
         type="button"
@@ -970,7 +1353,7 @@
           type="button"
           class="t-btn hide-sm"
           class:t-active={playback.shuffle}
-          onclick={() => tunifyApi.toggleShuffle().then((s) => (playback = s))}
+          onclick={handleToggleShuffle}
           data-tip="Shuffle"
         >
           <Shuffle size={14} />
@@ -981,10 +1364,7 @@
         <button
           type="button"
           class="play-trigger"
-          onclick={() => {
-            getTunifyTransport().triggerHaptic?.("medium");
-            void tunifyApi.togglePlayPause().then((s) => (playback = s));
-          }}
+          onclick={handleTogglePlayPause}
           aria-label="Play or pause"
         >
           {#if playback.status === "loading"}
@@ -1002,7 +1382,7 @@
           type="button"
           class="t-btn hide-sm"
           class:t-active={playback.repeat !== "off"}
-          onclick={() => tunifyApi.cycleRepeat().then((s) => (playback = s))}
+          onclick={handleCycleRepeat}
           data-tip={`Repeat: ${playback.repeat}`}
         >
           {#if playback.repeat === "one"}
@@ -1054,12 +1434,49 @@
     </div>
   </footer>
 
+  {#if miniDismissed && activeTab !== "deck" && playback.current_track}
+    <button
+      type="button"
+      class="mini-reopen-pill"
+      onclick={() => {
+        getTunifyTransport().triggerHaptic?.("selection");
+        miniDismissed = false;
+      }}
+      aria-label="Restore mini-player"
+    >
+      <Disc3 size={14} class={playback.status === "playing" ? "spin" : ""} color="#eb3223" />
+      <span class="reopen-label">{playback.current_track.title}</span>
+    </button>
+  {/if}
+
+  {#if toast}
+    <div class="studio-toast" role="status" aria-live="polite">
+      <span class="toast-msg">{toast.message}</span>
+      {#if toast.actionLabel && toast.onAction}
+        <button
+          type="button"
+          class="toast-action mono"
+          onclick={() => {
+            const fn = toast?.onAction;
+            dismissToast();
+            fn?.();
+          }}
+        >
+          {toast.actionLabel}
+        </button>
+      {/if}
+    </div>
+  {/if}
+
   <nav class="mobile-nav" aria-label="Mobile navigation">
     <button
       type="button"
       class="m-nav-btn"
       class:active={activeTab === "deck"}
-      onclick={() => (activeTab = "deck")}
+      onclick={() => {
+        getTunifyTransport().triggerHaptic?.("selection");
+        activeTab = "deck";
+      }}
     >
       <Disc3 size={18} />
       <span>Deck</span>
@@ -1068,7 +1485,10 @@
       type="button"
       class="m-nav-btn"
       class:active={activeTab === "library"}
-      onclick={() => (activeTab = "library")}
+      onclick={() => {
+        getTunifyTransport().triggerHaptic?.("selection");
+        activeTab = "library";
+      }}
     >
       <Library size={18} />
       <span>Library</span>
@@ -1078,7 +1498,10 @@
         type="button"
         class="m-nav-btn"
         class:active={activeTab === "ai"}
-        onclick={() => (activeTab = "ai")}
+        onclick={() => {
+          getTunifyTransport().triggerHaptic?.("selection");
+          activeTab = "ai";
+        }}
       >
         <Sparkles size={18} />
         <span>AI</span>
@@ -1088,7 +1511,10 @@
       type="button"
       class="m-nav-btn"
       class:active={activeTab === "inspector"}
-      onclick={openInspector}
+      onclick={() => {
+        getTunifyTransport().triggerHaptic?.("selection");
+        openInspector();
+      }}
     >
       <Activity size={18} />
       <span>Signal</span>
@@ -1097,7 +1523,10 @@
       type="button"
       class="m-nav-btn"
       class:active={activeTab === "settings"}
-      onclick={() => (activeTab = "settings")}
+      onclick={() => {
+        getTunifyTransport().triggerHaptic?.("selection");
+        activeTab = "settings";
+      }}
     >
       <Settings size={18} />
       <span>Settings</span>
@@ -1121,11 +1550,10 @@
       void runSearch();
     }}
     onPlayFromList={playFromList}
-    onEnqueue={(t, next) => tunifyApi.enqueueTrack(t, next).then((s) => (playback = s))}
+    onEnqueue={handleEnqueueTrack}
     onToggleLike={handleToggleLike}
     onStartRadio={handleStartRadio}
-    onAddToPlaylist={(pid, t) =>
-      tunifyApi.addTrackToPlaylist(pid, t).then(refreshLibrary)}
+    onAddToPlaylist={handleAddToPlaylist}
     onContextTrack={(t, list, idx, x, y) => openTrackContext(t, list, idx, x, y)}
   />
 
@@ -1140,11 +1568,11 @@
       if (list && idx !== undefined) void playFromList(list, idx);
       else void playFromList([t], 0);
     }}
-    onEnqueue={(t, next) => void tunifyApi.enqueueTrack(t, next).then((s) => (playback = s))}
+    onEnqueue={handleEnqueueTrack}
     onStartRadio={(t) => void handleStartRadio(t)}
     onToggleLike={(t) => void handleToggleLike(t)}
-    onAddToPlaylist={(pid, t) => void tunifyApi.addTrackToPlaylist(pid, t).then(refreshLibrary)}
-    onTogglePlayPause={() => void tunifyApi.togglePlayPause().then((s) => (playback = s))}
+    onAddToPlaylist={(pid, t) => void handleAddToPlaylist(pid, t)}
+    onTogglePlayPause={handleTogglePlayPause}
     onOpenSearch={() => (searchOpen = true)}
     onNavigate={(tab) => {
       if (tab === "inspector") {
@@ -1179,9 +1607,9 @@
     position: relative;
     display: grid;
     grid-template-rows: 1fr var(--player-h);
-    height: 100vh;
-    height: 100dvh;
-    width: 100vw;
+    height: 100%;
+    width: 100%;
+    max-width: 100%;
     overflow: hidden;
     background: var(--deck-bg);
   }
@@ -1585,6 +2013,61 @@
     }
   }
 
+  .mini-reopen-pill {
+    display: none;
+  }
+
+  .studio-toast {
+    position: fixed;
+    left: 50%;
+    bottom: calc(var(--player-h) + 14px);
+    transform: translateX(-50%);
+    z-index: 95;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    max-width: calc(100vw - 28px);
+    padding: 8px 14px;
+    border-radius: 999px;
+    background: rgba(16, 17, 22, 0.96);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.54);
+    color: var(--deck-text);
+    font-size: 12px;
+    font-weight: 500;
+    animation: toast-in 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .toast-msg {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .toast-action {
+    flex-shrink: 0;
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+  }
+
+  @keyframes toast-in {
+    from {
+      opacity: 0;
+      transform: translate(-50%, 6px);
+    }
+    to {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+  }
+
   @media (max-width: 900px) {
     .studio-shell {
       grid-template-rows: 1fr auto auto;
@@ -1592,12 +2075,14 @@
 
     .studio-bar {
       gap: 8px;
+      min-width: 0;
     }
 
     .brand-pill {
       height: 36px;
       padding: 0 12px 0 9px;
       gap: 7px;
+      flex-shrink: 0;
     }
 
     .wordmark {
@@ -1606,6 +2091,16 @@
 
     .bar-right {
       padding: 4px;
+      min-width: 0;
+      flex-shrink: 1;
+    }
+
+    .incog-label {
+      display: none;
+    }
+
+    .incog-toggle.active {
+      padding: 0 8px;
     }
 
     .search-trigger {
@@ -1621,6 +2116,8 @@
 
     .panel-scroll {
       padding: calc(64px + env(safe-area-inset-top, 0px)) 14px 20px;
+      overflow-x: hidden;
+      overscroll-behavior: contain;
     }
 
     .analog-console {
@@ -1631,6 +2128,43 @@
       background: rgba(14, 15, 19, 0.96);
       backdrop-filter: blur(18px);
       border-top: 1px solid rgba(255, 255, 255, 0.08);
+      transition: transform 150ms ease, opacity 150ms ease;
+    }
+
+    .analog-console.deck-hidden-sm,
+    .analog-console.mini-dismissed {
+      display: none;
+    }
+
+    .mini-reopen-pill {
+      position: fixed;
+      right: 14px;
+      bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+      z-index: 28;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      max-width: min(220px, 64vw);
+      height: 36px;
+      padding: 0 12px 0 10px;
+      border-radius: 999px;
+      background: rgba(16, 17, 22, 0.94);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--deck-border-strong);
+      color: var(--deck-text);
+      font-size: 12px;
+      font-weight: 600;
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.52);
+    }
+
+    .reopen-label {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .studio-toast {
+      bottom: calc(76px + env(safe-area-inset-bottom, 0px));
     }
 
     .console-left {
