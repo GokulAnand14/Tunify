@@ -91,8 +91,8 @@ importers:
         specifier: ^5.0.1
         version: 5.0.1
       lucide-svelte:
-        specifier: ^0.511.0
-        version: 0.511.0(svelte@5.59.2)
+        specifier: ^1.0.1
+        version: 1.0.1(svelte@5.59.2)
     devDependencies:
       '@sveltejs/vite-plugin-svelte':
         specifier: ^5.0.3
@@ -128,8 +128,8 @@ importers:
         specifier: ^5.1.0
         version: 5.1.0
       lucide-svelte:
-        specifier: ^0.511.0
-        version: 0.511.0(svelte@5.59.2)
+        specifier: ^1.0.1
+        version: 1.0.1(svelte@5.59.2)
       youtubei.js:
         specifier: ^18.3.0
         version: 18.3.0
@@ -890,8 +890,8 @@ packages:
     resolution: {integrity: sha512-B8nJCTi8JuSaDBg0tBdnImV6j5O2CXaqKfdj24ZTCFbyivN8KZ2Z+RL3aHjwJAfLutD9cNnObG4SIgW4gMufiw==}
     engines: {node: 20 || >=22}
 
-  lucide-svelte@0.511.0:
-    resolution: {integrity: sha512-cSBj1UPKt1EXnj3VBUidBqwHyFQ83pLYiTaQ/67Q5thnaP9IPohL2UXjqEzgSXXklYPYQKaAv+kmVdliDWFjWQ==}
+  lucide-svelte@1.0.1:
+    resolution: {integrity: sha512-WvzZgk0pqzgda+AErLvgWxHkfg/+GgUwqKMRHvzt0IqyMdmyEDzDCk3Z+Wo/3y753oIgx8u9Q4eUbWkghFa8Jg==}
     deprecated: Package deprecated. Please use @lucide/svelte instead.
     peerDependencies:
       svelte: ^3 || ^4 || ^5.0.0-next.42
@@ -1776,7 +1776,7 @@ snapshots:
 
   lru-cache@11.5.4: {}
 
-  lucide-svelte@0.511.0(svelte@5.59.2):
+  lucide-svelte@1.0.1(svelte@5.59.2):
     dependencies:
       svelte: 5.59.2
 
