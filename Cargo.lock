@@ -5552,7 +5552,7 @@ name = "tunify-backend"
 version = "0.1.4"
 dependencies = [
  "axum",
- "rand 0.9.5",
+ "rand 0.10.4",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -5570,7 +5570,7 @@ dependencies = [
 name = "tunify-core"
 version = "0.1.4"
 dependencies = [
- "rand 0.9.5",
+ "rand 0.10.4",
  "rusqlite",
  "serde",
  "serde_json",
