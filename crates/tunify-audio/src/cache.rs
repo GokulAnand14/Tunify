@@ -813,11 +813,7 @@ fn content_type_for_ext(ext: Option<&str>) -> &'static str {
 }
 
 enum RangeOutcome {
-    Ok {
-        start: u64,
-        end: u64,
-        partial: bool,
-    },
+    Ok { start: u64, end: u64, partial: bool },
     NotSatisfiable,
 }
 
@@ -874,7 +870,11 @@ fn serve_ephemeral_bytes(data: &Bytes, ext: &str, headers: &HeaderMap) -> Respon
     let total_len = data.len() as u64;
     let content_type = content_type_for_ext(Some(ext));
     let (start, end, partial) = match resolve_byte_range(headers, total_len) {
-        RangeOutcome::Ok { start, end, partial } => (start, end, partial),
+        RangeOutcome::Ok {
+            start,
+            end,
+            partial,
+        } => (start, end, partial),
         RangeOutcome::NotSatisfiable => {
             return (
                 StatusCode::RANGE_NOT_SATISFIABLE,
@@ -888,7 +888,14 @@ fn serve_ephemeral_bytes(data: &Bytes, ext: &str, headers: &HeaderMap) -> Respon
     } else {
         data.slice(start as usize..=end as usize)
     };
-    build_byte_response(Body::from(slice), total_len, start, end, partial, content_type)
+    build_byte_response(
+        Body::from(slice),
+        total_len,
+        start,
+        end,
+        partial,
+        content_type,
+    )
 }
 
 async fn serve_cached_file(path: &Path, headers: &HeaderMap) -> Response {
@@ -902,7 +909,11 @@ async fn serve_cached_file(path: &Path, headers: &HeaderMap) -> Response {
     let content_type = content_type_for_ext(path.extension().and_then(|e| e.to_str()));
 
     let (start, end, partial) = match resolve_byte_range(headers, total_len) {
-        RangeOutcome::Ok { start, end, partial } => (start, end, partial),
+        RangeOutcome::Ok {
+            start,
+            end,
+            partial,
+        } => (start, end, partial),
         RangeOutcome::NotSatisfiable => {
             return (
                 StatusCode::RANGE_NOT_SATISFIABLE,
@@ -923,7 +934,14 @@ async fn serve_cached_file(path: &Path, headers: &HeaderMap) -> Response {
         return (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response();
     }
 
-    build_byte_response(Body::from(buf), total_len, start, end, partial, content_type)
+    build_byte_response(
+        Body::from(buf),
+        total_len,
+        start,
+        end,
+        partial,
+        content_type,
+    )
 }
 
 fn parse_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
@@ -981,10 +999,8 @@ mod tests {
 
     #[tokio::test]
     async fn incognito_ingest_stays_in_memory_and_clears_on_disable() {
-        let dir = std::env::temp_dir().join(format!(
-            "tunify_incognito_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("tunify_incognito_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cache = AudioCache::new(&dir).unwrap();
         let proxy = LocalProxyServer::start(cache.clone()).await.unwrap();
@@ -1002,7 +1018,11 @@ mod tests {
             .unwrap();
         let ingest_status = ingest.status();
         let ingest_body = ingest.text().await.unwrap_or_default();
-        assert_eq!(ingest_status, StatusCode::OK, "ingest failed: {ingest_body}");
+        assert_eq!(
+            ingest_status,
+            StatusCode::OK,
+            "ingest failed: {ingest_body}"
+        );
         assert!(cache.find_cached("incog123").is_none());
         assert_eq!(cache.stats(), (0, 0));
 

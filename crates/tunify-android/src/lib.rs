@@ -1216,7 +1216,11 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativePlayMediaItem<'loc
             .ok_or_else(|| "Tunify engine not initialized".to_string())?;
         let engine = Arc::clone(&rt.engine);
         let home_snapshot = rt.cached_home.lock().expect("cached_home mutex").clone();
-        let search_snapshot = rt.cached_search.lock().expect("cached_search mutex").clone();
+        let search_snapshot = rt
+            .cached_search
+            .lock()
+            .expect("cached_search mutex")
+            .clone();
 
         let dispatch_res = rt.tokio.block_on(async move {
             let trimmed_sq = sq.trim();
@@ -1304,7 +1308,9 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativePlayMediaItem<'loc
                 let liked = engine.list_liked_tracks().await?;
                 if let Some((idx, track)) = liked.iter().enumerate().find(|(_, t)| t.id == track_id)
                 {
-                    return engine.play_track(track.clone(), Some(liked), Some(idx)).await;
+                    return engine
+                        .play_track(track.clone(), Some(liked), Some(idx))
+                        .await;
                 }
             }
 
@@ -1319,7 +1325,8 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativePlayMediaItem<'loc
                         .await;
                 }
                 let history = engine.list_history(Some(30)).await.unwrap_or_default();
-                if let Some((idx, track)) = history.iter().enumerate().find(|(_, t)| t.id == track_id)
+                if let Some((idx, track)) =
+                    history.iter().enumerate().find(|(_, t)| t.id == track_id)
                 {
                     return engine
                         .play_track(track.clone(), Some(history), Some(idx))
@@ -1496,7 +1503,9 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeStartCurrentTrackR
             if radio.is_empty() {
                 return Err("No radio tracks returned".to_string());
             }
-            engine.replace_queue_preserving_current(track, radio).await?;
+            engine
+                .replace_queue_preserving_current(track, radio)
+                .await?;
             Ok::<_, String>(())
         })
         .is_ok();

@@ -5484,7 +5484,7 @@ dependencies = [
 
 [[package]]
 name = "tunify-ai"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -5498,7 +5498,7 @@ dependencies = [
 
 [[package]]
 name = "tunify-android"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "jni 0.21.1",
  "serde",
@@ -5513,7 +5513,7 @@ dependencies = [
 
 [[package]]
 name = "tunify-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "raw-window-handle",
  "serde",
@@ -5532,7 +5532,7 @@ dependencies = [
 
 [[package]]
 name = "tunify-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "reqwest 0.12.28",
@@ -5549,7 +5549,7 @@ dependencies = [
 
 [[package]]
 name = "tunify-backend"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "rand 0.9.5",
@@ -5568,7 +5568,7 @@ dependencies = [
 
 [[package]]
 name = "tunify-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rand 0.9.5",
  "rusqlite",
@@ -5581,7 +5581,7 @@ dependencies = [
 
 [[package]]
 name = "tunify-lyrics"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -5593,7 +5593,7 @@ dependencies = [
 
 [[package]]
 name = "tunify-yt"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "reqwest 0.12.28",
  "rquickjs-sys",

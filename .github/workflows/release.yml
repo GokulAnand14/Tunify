@@ -111,13 +111,18 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK and set environment
+      - name: Accept Android SDK licenses and install NDK
         run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDK_BIN="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDK_BIN}" --licenses >/dev/null || true
           NDK_VERSION="27.3.13750724"
-          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          if [ ! -d "${SDK_ROOT}/ndk/${NDK_VERSION}" ]; then
+            (yes || true) | "${SDK_BIN}" "ndk;${NDK_VERSION}"
+            test -d "${SDK_ROOT}/ndk/${NDK_VERSION}"
+          fi
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
