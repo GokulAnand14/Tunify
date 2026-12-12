@@ -94,7 +94,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install bindgen and build dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev pkg-config
@@ -109,15 +109,15 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
 
       - uses: android-actions/setup-android@v3
 
       - name: Install Android NDK and set environment
         run: |
-          NDK_VERSION="27.2.12479018"
+          NDK_VERSION="27.3.13750724"
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}"
-          echo "NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -125,22 +125,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install JS dependencies and initialize Android project
+      - name: Build Rust Android libraries and Capacitor APK
+        env:
+          TUNIFY_RUST_PROFILE: release
         run: |
           pnpm install --frozen-lockfile
-          pnpm --filter @tunify/app tauri android init
-          cp -r apps/tunify/src-tauri/icons/android/* apps/tunify/src-tauri/gen/android/app/src/main/res/
-          rm -f apps/tunify/src-tauri/gen/android/app/src/main/res/drawable/ic_launcher_background.xml apps/tunify/src-tauri/gen/android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml
+          bash apps/mobile/scripts/build-rust-android.sh
+          pnpm --filter @tunify/mobile cap:sync
+          cd apps/mobile/android && ./gradlew assembleDebug
 
-      - name: Build and upload Android APK
-        uses: tauri-apps/tauri-action@v0
+      - name: Upload Android APK
+        uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          projectPath: apps/tunify
-          mobile: android
-          args: --apk --debug
-          tagName: ${{ needs.prepare-release.outputs.tag }}
-          releaseName: "Tunify ${{ needs.prepare-release.outputs.tag }}"
-          releaseDraft: false
-          prerelease: false
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          files: apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk

@@ -6,6 +6,8 @@ members = [
     "crates/tunify-audio",
     "crates/tunify-ai",
     "crates/tunify-lyrics",
+    "crates/tunify-backend",
+    "crates/tunify-android",
     "apps/tunify/src-tauri",
 ]
 
@@ -25,7 +27,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rusqlite = { version = "0.39", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rustypipe = { version = "0.11.4", default-features = false, features = ["rustls-tls-webpki-roots"] }
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
+jni = "0.21"
 rodio = { version = "0.23", default-features = false, features = ["playback", "flac", "mp3", "mp4", "vorbis", "wav"] }
 symphonia = { version = "0.6", features = ["aac", "isomp4", "mkv", "ogg", "mp3", "flac", "vorbis", "pcm", "wav"] }
 souvlaki = "0.9"

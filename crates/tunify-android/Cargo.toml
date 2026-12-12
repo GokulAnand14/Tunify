@@ -1,0 +1,20 @@
+[package]
+name = "tunify-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "tunify_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tunify-core.workspace = true
+tunify-audio.workspace = true
+tunify-backend = { path = "../tunify-backend" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+jni.workspace = true

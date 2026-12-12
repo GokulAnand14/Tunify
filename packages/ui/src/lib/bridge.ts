@@ -1,0 +1,54 @@
+import type { AudioLevel, PlaybackState } from "@tunify/shared-types";
+
+export type DeckTheme = "paper" | "crimson" | "noir";
+export type HapticStyle = "light" | "medium" | "selection";
+
+export interface MobileAudioController {
+  syncMetadata: (state: PlaybackState) => void;
+  destroy: () => void;
+}
+
+export interface MobileAudioOptions {
+  onPlaybackSync: (next: PlaybackState) => void;
+  onAudioLevel: (lvl: AudioLevel) => void;
+  onEndedNext: () => void;
+  onPrevious: () => void;
+  onSeek: (secs: number) => void;
+  onTogglePlayPause: () => void;
+  onError?: (trackId: string, message: string) => void;
+}
+
+export interface TunifyTransport {
+  readonly kind: "tauri" | "capacitor" | "web";
+  invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
+  listen<T>(event: string, cb: (payload: T) => void): Promise<() => void>;
+  openExternalUrl(url: string): Promise<void>;
+  windowAction?(action: "minimize" | "toggleMaximize" | "close"): Promise<void> | void;
+  onThemeChange?(theme: DeckTheme): Promise<void> | void;
+  triggerHaptic?(style: HapticStyle): void;
+  registerBackHandler?(handler: () => boolean): () => void;
+  setupMobileAudio?(options: MobileAudioOptions): MobileAudioController;
+}
+
+const fallbackTransport: TunifyTransport = {
+  kind: "web",
+  async invoke<T>(command: string): Promise<T> {
+    throw new Error(`Tunify transport not configured for command: ${command}`);
+  },
+  async listen(): Promise<() => void> {
+    return () => {};
+  },
+  async openExternalUrl(url: string): Promise<void> {
+    window.open(url, "_blank", "noopener,noreferrer");
+  },
+};
+
+let activeTransport: TunifyTransport = fallbackTransport;
+
+export function configureTunifyTransport(transport: TunifyTransport): void {
+  activeTransport = transport;
+}
+
+export function getTunifyTransport(): TunifyTransport {
+  return activeTransport;
+}

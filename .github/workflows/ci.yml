@@ -34,7 +34,9 @@ jobs:
         run: pnpm -r check
 
       - name: Build web bundle
-        run: pnpm build:web
+        run: |
+          pnpm build:web
+          pnpm build:mobile
 
   rust:
     name: Rust (${{ matrix.os }})

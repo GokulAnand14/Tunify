@@ -260,6 +260,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
+ "base64 0.22.1",
  "bytes",
  "form_urlencoded",
  "futures-util",
@@ -278,8 +279,10 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
+ "sha1",
  "sync_wrapper",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tower-layer",
  "tower-service",
@@ -4961,16 +4964,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tauri-plugin-native-audio"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3b5810f836215ffb05383dc0fd6019e7d3d5b0eb7e84b6bb15efc55ca3c540e"
-dependencies = [
- "tauri",
- "tauri-plugin",
-]
-
-[[package]]
 name = "tauri-plugin-opener"
 version = "2.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5248,6 +5241,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5462,6 +5467,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.9.5",
+ "sha1",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tunify-ai"
 version = "0.1.0"
 dependencies = [
@@ -5476,27 +5497,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunify-android"
+version = "0.1.0"
+dependencies = [
+ "jni 0.21.1",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "tunify-audio",
+ "tunify-backend",
+ "tunify-core",
+]
+
+[[package]]
 name = "tunify-app"
 version = "0.1.0"
 dependencies = [
  "raw-window-handle",
- "reqwest 0.12.28",
  "serde",
  "serde_json",
  "souvlaki",
  "tauri",
  "tauri-build",
- "tauri-plugin-native-audio",
  "tauri-plugin-opener",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "tunify-ai",
  "tunify-audio",
+ "tunify-backend",
  "tunify-core",
- "tunify-lyrics",
- "tunify-yt",
 ]
 
 [[package]]
@@ -5514,6 +5545,25 @@ dependencies = [
  "tracing",
  "tunify-core",
  "url",
+]
+
+[[package]]
+name = "tunify-backend"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "rand 0.9.5",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tunify-ai",
+ "tunify-audio",
+ "tunify-core",
+ "tunify-lyrics",
+ "tunify-yt",
 ]
 
 [[package]]

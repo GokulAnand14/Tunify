@@ -290,8 +290,8 @@ impl LocalProxyServer {
         let bg_pending = Arc::new(Mutex::new(HashMap::new()));
         let http = Client::builder()
             .user_agent(STREAM_USER_AGENT)
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(25))
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(20))
             .build()
             .expect("reqwest client build failed");
         let stream_http = Client::builder()
@@ -432,6 +432,21 @@ impl LocalProxyServer {
             .remove(req_id);
     }
 
+    pub fn set_bg_ready(&self, status: std::result::Result<(), String>) {
+        let _ = self.bg_ready_tx.send(Some(status));
+    }
+
+    pub fn complete_bg_mint(&self, req_id: &str, result: std::result::Result<String, String>) {
+        if let Some(tx) = self
+            .bg_pending
+            .lock()
+            .expect("bg_pending mutex poisoned")
+            .remove(req_id)
+        {
+            let _ = tx.send(result);
+        }
+    }
+
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
     }
@@ -449,13 +464,12 @@ impl LocalProxyServer {
         url
     }
 
-    /// Probes the upstream URL with a short 1 KiB range request to verify it is a playable
+    /// Probes the upstream URL with a standard GET (headers only) to verify it is a playable
     /// direct audio stream before handing `/stream/{id}` to the mobile audio player.
     pub async fn probe_stream_url(&self, url: &str) -> bool {
         let resp = match self
             .http
             .get(url)
-            .header(reqwest::header::RANGE, "bytes=0-1023")
             .timeout(Duration::from_secs(4))
             .send()
             .await
@@ -636,8 +650,7 @@ async fn handle_yt_proxy(
     let req_method =
         reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
 
-    let mut req = state.http.request(req_method, target_url);
-
+    let mut hdr_pairs: Vec<(String, String)> = Vec::new();
     if let Some(raw_hdrs) = headers
         .get("x-target-headers")
         .and_then(|v| v.to_str().ok())
@@ -648,16 +661,37 @@ async fn handle_yt_proxy(
                 if lower == "host" || lower == "content-length" || lower == "connection" {
                     continue;
                 }
-                req = req.header(&k, &v);
+                hdr_pairs.push((k, v));
             }
         }
     }
 
-    if !body.is_empty() {
-        req = req.body(body);
+    let mut upstream_res = None;
+    for attempt in 0..2 {
+        let mut req = state.http.request(req_method.clone(), target_url);
+        for (k, v) in &hdr_pairs {
+            req = req.header(k, v);
+        }
+        if !body.is_empty() {
+            req = req.body(body.clone());
+        }
+        match req.send().await {
+            Ok(r) => {
+                upstream_res = Some(Ok(r));
+                break;
+            }
+            Err(err) if attempt == 0 && (err.is_connect() || err.is_timeout()) => {
+                tracing::warn!(url = %target_url, error = %err, "retrying yt_proxy after transient error");
+                continue;
+            }
+            Err(err) => {
+                upstream_res = Some(Err(err));
+                break;
+            }
+        }
     }
 
-    let upstream = match req.send().await {
+    let upstream = match upstream_res.expect("upstream_res populated") {
         Ok(r) => r,
         Err(err) => {
             return with_cors_headers(
@@ -745,6 +779,9 @@ async fn handle_stream(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("unknown");
     tracing::info!(video_id = %video_id, status = status.as_u16(), content_type = %ct, "proxying stream");
+    if !status.is_success() {
+        tracing::warn!(video_id = %video_id, status = status.as_u16(), "upstream stream returned non-success status");
+    }
     let mut builder = Response::builder().status(status);
 
     for name in [

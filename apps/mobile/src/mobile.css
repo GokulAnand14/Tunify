@@ -1,0 +1,6 @@
+html,
+body,
+#app {
+  overscroll-behavior: none;
+  height: 100dvh;
+}

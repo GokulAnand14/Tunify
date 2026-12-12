@@ -10,9 +10,16 @@ build/
 .vite/
 
 # Tauri
-apps/tunify/src-tauri/gen/schemas/
-apps/tunify/src-tauri/gen/android/
-apps/tunify/src-tauri/gen/apple/
+apps/tunify/src-tauri/gen/
+
+# Capacitor Android build outputs
+apps/mobile/android/app/src/main/jniLibs/
+apps/mobile/android/app/src/main/assets/public/
+apps/mobile/android/.gradle/
+apps/mobile/android/app/build/
+apps/mobile/android/build/
+apps/mobile/android/local.properties
+apps/mobile/android/capacitor-cordova-android-plugins/
 
 # Environment & local data
 .env

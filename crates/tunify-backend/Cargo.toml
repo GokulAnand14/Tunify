@@ -1,0 +1,20 @@
+[package]
+name = "tunify-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tunify-core.workspace = true
+tunify-yt.workspace = true
+tunify-audio.workspace = true
+tunify-ai.workspace = true
+tunify-lyrics.workspace = true
+tokio.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rand.workspace = true

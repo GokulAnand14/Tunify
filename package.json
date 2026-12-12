@@ -7,8 +7,12 @@
   "scripts": {
     "dev": "pnpm --filter @tunify/app tauri dev",
     "dev:web": "pnpm --filter @tunify/app dev",
+    "dev:mobile": "pnpm --filter @tunify/mobile dev",
     "build": "pnpm --filter @tunify/app tauri build",
     "build:web": "pnpm --filter @tunify/app build",
+    "build:mobile": "pnpm --filter @tunify/mobile build",
+    "android:build": "pnpm --filter @tunify/mobile android:build",
+    "android:run": "pnpm --filter @tunify/mobile android:run",
     "check": "pnpm -r check && cargo check --workspace",
     "test": "cargo test --workspace"
   }

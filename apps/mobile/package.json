@@ -1,0 +1,33 @@
+{
+  "name": "@tunify/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit",
+    "cap:sync": "pnpm build && cap sync android",
+    "rust:android": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-rust-android.ps1",
+    "android:build": "pnpm rust:android && pnpm cap:sync && cd android && .\\gradlew.bat assembleDebug",
+    "android:run": "pnpm rust:android && pnpm cap:sync && cap run android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^9.1.1",
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/core": "^9.1.1",
+    "@capacitor/haptics": "^9.0.0",
+    "@capacitor/status-bar": "^9.0.2",
+    "@tunify/shared-types": "workspace:*",
+    "@tunify/ui": "workspace:*"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.1.1",
+    "@sveltejs/vite-plugin-svelte": "^5.0.3",
+    "svelte": "^5.28.0",
+    "svelte-check": "^4.1.6",
+    "typescript": "^5.8.0",
+    "vite": "^6.3.0"
+  }
+}
