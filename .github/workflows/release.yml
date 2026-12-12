@@ -137,7 +137,7 @@ jobs:
           pnpm install --frozen-lockfile
           bash apps/mobile/scripts/build-rust-android.sh
           pnpm --filter @tunify/mobile cap:sync
-          cd apps/mobile/android && ./gradlew assembleDebug
+          cd apps/mobile/android && chmod +x gradlew && ./gradlew assembleDebug
 
       - name: Upload Android APK
         uses: softprops/action-gh-release@v2
