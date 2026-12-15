@@ -9,8 +9,10 @@ import type {
   Playlist,
   PlaylistDetail,
   SearchSuggestions,
+  SpotifyImportResult,
   Track,
   TransparencySnapshot,
+  UpdateDownloadProgress,
   UpdateInfo,
 } from "@tunify/shared-types";
 import { getTunifyTransport } from "./bridge";
@@ -50,6 +52,8 @@ export const tunifyApi = {
   getTrackRadio: (videoId: string) => invoke<Track[]>("get_track_radio", { videoId }),
   importYoutubePlaylist: (urlOrId: string, playlistName?: string) =>
     invoke<PlaylistDetail>("import_youtube_playlist", { urlOrId, playlistName }),
+  importSpotifyPlaylist: (urlOrId: string, playlistName?: string) =>
+    invoke<SpotifyImportResult>("import_spotify_playlist", { urlOrId, playlistName }),
 
   playTrack: (track: Track, queue?: Track[], startIndex?: number) =>
     invoke<PlaybackDispatch>("play_track", { track, queue, startIndex }),
@@ -129,7 +133,42 @@ export const tunifyApi = {
     invoke<string>("ai_analyze_lyrics", { track, lyrics, targetLanguage }),
 
   getAppVersion: () => invoke<string>("get_app_version"),
-  checkForUpdate: () => invoke<UpdateInfo>("check_for_update"),
+  checkForUpdate: async (): Promise<UpdateInfo> => {
+    const transport = getTunifyTransport();
+    if (transport.checkForDesktopUpdate) {
+      try {
+        const desktopUpdate = await transport.checkForDesktopUpdate();
+        if (desktopUpdate) return desktopUpdate;
+      } catch {
+        // Fall back to GitHub Releases API check when updater manifest is unavailable
+      }
+    }
+    const info = await invoke<UpdateInfo>("check_for_update");
+    if (
+      transport.kind === "capacitor" &&
+      transport.installAppUpdate &&
+      info.platform === "android" &&
+      info.asset_name?.toLowerCase().endsWith(".apk") &&
+      info.download_url.startsWith("https://")
+    ) {
+      return { ...info, can_auto_install: true };
+    }
+    return info;
+  },
+  installUpdate: async (
+    onProgress?: (progress: UpdateDownloadProgress) => void,
+    info?: UpdateInfo | null,
+  ): Promise<void> => {
+    const transport = getTunifyTransport();
+    if (info && transport.installAppUpdate) {
+      await transport.installAppUpdate(info, onProgress);
+      return;
+    }
+    if (!transport.installDesktopUpdate) {
+      throw new Error("In-app auto-update is not supported on this platform.");
+    }
+    await transport.installDesktopUpdate(onProgress);
+  },
 
   onPlaybackState: (cb: (state: PlaybackState) => void): Promise<() => void> =>
     listen<PlaybackState>("tunify://playback-state", cb),

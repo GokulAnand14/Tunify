@@ -143,10 +143,12 @@
 
   .danger-modal {
     position: relative;
-    overflow: hidden;
+    overflow-x: hidden;
+    overflow-y: auto;
     width: min(460px, 100%);
-    background: #111216;
-    border: 1px solid rgba(235, 50, 35, 0.35);
+    max-height: 90dvh;
+    background: var(--deck-surface);
+    border: 1px solid var(--danger-border);
     border-radius: 14px;
     padding: 22px;
     display: flex;
@@ -277,8 +279,8 @@
   }
 
   .phrase-box input {
-    background: #0a0b0e;
-    border: 1px solid rgba(235, 50, 35, 0.35);
+    background: var(--deck-bg);
+    border: 1px solid var(--danger-border);
     border-radius: 8px;
     padding: 8px 10px;
     font-size: 13px;

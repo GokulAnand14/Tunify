@@ -17,6 +17,9 @@ use tunify_core::{
 };
 use url::Url;
 
+pub mod spotify;
+pub use spotify::MatchedSpotifyPlaylist;
+
 const SPONSORBLOCK_API: &str = "https://sponsor.ajay.app/api/skipSegments";
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(300);
 const SEARCH_CACHE_MAX: usize = 128;
@@ -235,6 +238,10 @@ impl YouTubeClient {
                 Ok((pl.name, tracks))
             }
         }
+    }
+
+    pub async fn import_spotify_playlist(&self, input: &str) -> Result<MatchedSpotifyPlaylist> {
+        spotify::import_spotify_playlist(self, input).await
     }
 
     pub async fn resolve_audio_stream(

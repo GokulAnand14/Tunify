@@ -143,6 +143,15 @@ pub struct PlaylistDetail {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpotifyImportResult {
+    pub detail: PlaylistDetail,
+    pub source_total: usize,
+    pub matched_count: usize,
+    pub skipped_tracks: Vec<String>,
+    pub truncated_at_limit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LyricLine {
     pub time_secs: f64,
     pub text: String,

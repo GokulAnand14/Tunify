@@ -71,6 +71,14 @@ export interface PlaylistDetail {
   tracks: Track[];
 }
 
+export interface SpotifyImportResult {
+  detail: PlaylistDetail;
+  source_total: number;
+  matched_count: number;
+  skipped_tracks: string[];
+  truncated_at_limit: boolean;
+}
+
 export interface LyricLine {
   time_secs: number;
   text: string;
@@ -149,4 +157,12 @@ export interface UpdateInfo {
   asset_name?: string;
   published_at?: string;
   platform: string;
+  can_auto_install?: boolean;
+}
+
+export interface UpdateDownloadProgress {
+  phase: "downloading" | "installing" | "restarting" | "prompted" | "permission_required";
+  downloadedBytes: number;
+  totalBytes?: number;
+  message?: string;
 }

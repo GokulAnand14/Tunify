@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { AtSign, Code2, Disc3, Download, Github, Radio } from "lucide-svelte";
+  import { AtSign, Code2, Disc3, Download, Github, Play, Radio } from "lucide-svelte";
   import { TRACK_SECTIONS, type DeckTheme } from "../sections";
   import { GITHUB_REPO_URL } from "../releases";
 
@@ -53,6 +53,13 @@
   </nav>
 
   <div class="bar-right">
+    <a class="try-web-pill mono" href="/play" title="Launch Tunify Web Player">
+      <Play size={12} />
+      <span>Try Web</span>
+    </a>
+
+    <span class="bar-divider" aria-hidden="true"></span>
+
     <div class="theme-switch" role="group" aria-label="Deck theme">
       {#each THEMES as t (t.id)}
         <button
@@ -209,6 +216,26 @@
     padding: 0 6px 0 8px;
   }
 
+  .try-web-pill {
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background: #eb3223;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background-color 140ms ease, transform 140ms ease;
+  }
+
+  .try-web-pill:hover {
+    background: #ff4738;
+    transform: translateY(-1px);
+  }
+
   .theme-switch {
     display: inline-flex;
     align-items: center;
@@ -303,6 +330,11 @@
       padding: 0 5px 0 7px;
     }
 
+    .try-web-pill {
+      padding: 0 8px;
+      font-size: 10px;
+    }
+
     .theme-switch {
       gap: 3px;
     }
@@ -318,13 +350,48 @@
     }
   }
 
-  @media (max-width: 400px) {
+  @media (max-width: 480px) {
+    .studio-bar {
+      left: 10px;
+      right: 10px;
+      gap: 4px;
+    }
+
     .wordmark {
       display: none;
     }
 
     .brand-pill {
       padding: 0 9px;
+    }
+
+    .nav-marker {
+      width: 24px;
+      height: 26px;
+    }
+
+    .nav-marker.active {
+      width: 28px;
+    }
+
+    .bar-divider,
+    .repo-link {
+      display: none;
+    }
+
+    .bar-right {
+      padding: 0 6px;
+      gap: 5px;
+    }
+
+    .try-web-pill {
+      padding: 0 7px;
+      font-size: 10px;
+    }
+
+    .theme-swatch {
+      width: 18px;
+      height: 18px;
     }
   }
 </style>

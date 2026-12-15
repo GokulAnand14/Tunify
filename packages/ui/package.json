@@ -8,7 +8,9 @@
     "./app.css": "./src/app.css",
     "./bridge": "./src/lib/bridge.ts",
     "./api": "./src/lib/api.ts",
-    "./platform": "./src/lib/platform.ts"
+    "./platform": "./src/lib/platform.ts",
+    "./mobilePoToken": "./src/lib/mobilePoToken.ts",
+    "./webTransport": "./src/lib/web/webTransport.ts"
   },
   "scripts": {
     "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit"

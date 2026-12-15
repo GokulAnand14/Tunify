@@ -2,7 +2,10 @@
   import { onMount } from "svelte";
   import {
     Activity,
+    AlertTriangle,
     Disc3,
+    Download,
+    Info,
     Library,
     Minus,
     Pause,
@@ -30,6 +33,7 @@
     Playlist,
     PlaylistDetail,
     SearchSuggestions,
+    SpotifyImportResult,
     Track,
     TransparencySnapshot,
     UpdateInfo,
@@ -63,6 +67,7 @@
   const TAB_STORAGE_KEY = "tunify.activeTab";
   const CRATE_FILTER_KEY = "tunify.crateFilter";
   const SKIPPED_UPDATE_KEY = "tunify.skippedUpdateVersion";
+  const WEB_NOTICE_DISMISSED_KEY = "tunify.web.appBannerDismissed";
 
   type SleepTimerState =
     | { kind: "off" }
@@ -78,9 +83,9 @@
 
   let activeTab = $state<NavTab>("deck");
   let deckTheme = $state<DeckTheme>("paper");
-  let deckSource = $state<DeckSource>("charts");
+  let deckSource = $state<DeckSource>("queue");
   let deckLyricsOpen = $state(false);
-  let crateFilter = $state<CrateFilter>("charts");
+  let crateFilter = $state<CrateFilter>("playlists");
   let searchOpen = $state(false);
   let contextMenu = $state<ContextMenuState>(null);
 
@@ -132,14 +137,13 @@
   const clientSearchCache = new Map<string, Track[]>();
   const clientSuggestCache = new Map<string, SearchSuggestions>();
 
-  let homeCharts = $state<Track[]>([]);
-  let homeLoading = $state(false);
   let historyTracks = $state<Track[]>([]);
   let likedTracks = $state<Track[]>([]);
   let playlists = $state<Playlist[]>([]);
   let selectedPlaylist = $state<PlaylistDetail | null>(null);
 
   let libraryBusy = $state(false);
+  let spotifyImportReport = $state<SpotifyImportResult | null>(null);
   let globalError = $state("");
 
   let lyrics = $state<LyricsResult | undefined>(undefined);
@@ -151,6 +155,21 @@
   let mobileAudio = $state<MobileAudioController | null>(null);
   let updateInfo = $state<UpdateInfo | null>(null);
   let updateDialogOpen = $state(false);
+  const isWebRuntime = getTunifyTransport().kind === "web";
+  let webAppNoticeOpen = $state(false);
+  let bannerHeight = $state(0);
+
+  let hasTopBanner = $derived(Boolean(globalError) || (isWebRuntime && webAppNoticeOpen));
+  let bannerOffsetPx = $derived(hasTopBanner && bannerHeight > 0 ? bannerHeight + 10 : 0);
+
+  function dismissWebNotice() {
+    webAppNoticeOpen = false;
+    try {
+      localStorage.setItem(WEB_NOTICE_DISMISSED_KEY, "1");
+    } catch {
+      // ignore
+    }
+  }
 
   let likedIds = $derived(new Set(likedTracks.map((t) => t.id)));
 
@@ -211,24 +230,29 @@
 
   let deckTracks = $derived.by(() => {
     if (deckSource === "queue") return dedupeTracks(playback.queue);
-    if (deckSource === "charts") return dedupeTracks(homeCharts);
+    if (deckSource === "playlists") return dedupeTracks(selectedPlaylist?.tracks ?? []);
     if (deckSource === "history") return dedupeTracks(historyTracks);
     return dedupeTracks(likedTracks);
   });
 
   let crateTracks = $derived.by(() => {
-    if (crateFilter === "charts") return dedupeTracks(homeCharts);
     if (crateFilter === "history") return dedupeTracks(historyTracks);
     if (crateFilter === "liked") return dedupeTracks(likedTracks);
     return dedupeTracks(selectedPlaylist?.tracks ?? []);
   });
 
   $effect(() => {
-    if (crateFilter === "playlists" && !selectedPlaylist && playlists.length > 0) {
+    if (
+      (crateFilter === "playlists" || deckSource === "playlists") &&
+      !selectedPlaylist &&
+      playlists.length > 0
+    ) {
       void tunifyApi
         .getPlaylistDetail(playlists[0].id)
         .then((detail) => {
-          if (crateFilter === "playlists" && !selectedPlaylist) selectedPlaylist = detail;
+          if ((crateFilter === "playlists" || deckSource === "playlists") && !selectedPlaylist) {
+            selectedPlaylist = detail;
+          }
         })
         .catch(() => {});
     }
@@ -327,14 +351,18 @@
       ) {
         activeTab = savedTab;
       }
-      const savedCrate = localStorage.getItem(CRATE_FILTER_KEY) as CrateFilter | null;
+      const savedCrate = localStorage.getItem(CRATE_FILTER_KEY) as string | null;
       if (
-        savedCrate === "charts" ||
+        savedCrate === "playlists" ||
         savedCrate === "liked" ||
-        savedCrate === "history" ||
-        savedCrate === "playlists"
+        savedCrate === "history"
       ) {
         crateFilter = savedCrate;
+      } else if (savedCrate === "charts") {
+        crateFilter = "playlists";
+      }
+      if (isWebRuntime && !localStorage.getItem(WEB_NOTICE_DISMISSED_KEY)) {
+        webAppNoticeOpen = true;
       }
     } catch {
       // ignore
@@ -386,6 +414,26 @@
       return false;
     });
 
+    let updateTimer: ReturnType<typeof setInterval> | null = null;
+    const runUpdateCheck = () => {
+      void tunifyApi
+        .checkForUpdate()
+        .then((info) => {
+          updateInfo = info;
+          if (!info.update_available) return;
+          let skipped = "";
+          try {
+            skipped = localStorage.getItem(SKIPPED_UPDATE_KEY) ?? "";
+          } catch {
+            // ignore storage failure
+          }
+          if (skipped !== info.latest_version && !updateDialogOpen) {
+            updateDialogOpen = true;
+          }
+        })
+        .catch(() => {});
+    };
+
     (async () => {
       try {
         const [pb, cfg, liked, pls, hist, proxyBaseUrl] = await Promise.all([
@@ -413,24 +461,8 @@
         globalError = String(e);
       }
 
-      loadHome();
-
-      void tunifyApi
-        .checkForUpdate()
-        .then((info) => {
-          updateInfo = info;
-          if (!info.update_available) return;
-          let skipped = "";
-          try {
-            skipped = localStorage.getItem(SKIPPED_UPDATE_KEY) ?? "";
-          } catch {
-            // ignore storage failure
-          }
-          if (skipped !== info.latest_version) {
-            updateDialogOpen = true;
-          }
-        })
-        .catch(() => {});
+      runUpdateCheck();
+      updateTimer = setInterval(runUpdateCheck, 4 * 60 * 60 * 1000);
 
       unlisten = await tunifyApi.onPlaybackState((nextState) => {
         playback = nextState;
@@ -513,19 +545,9 @@
       if (suggestDebounceTimer) clearTimeout(suggestDebounceTimer);
       if (prefetchTimer) clearTimeout(prefetchTimer);
       if (toastTimer) clearTimeout(toastTimer);
+      if (updateTimer) clearInterval(updateTimer);
     };
   });
-
-  async function loadHome() {
-    homeLoading = true;
-    try {
-      homeCharts = await tunifyApi.getHomeRecommendations();
-    } catch (e) {
-      globalError = String(e);
-    } finally {
-      homeLoading = false;
-    }
-  }
 
   async function refreshLibrary() {
     const [liked, pls, hist] = await Promise.all([
@@ -574,6 +596,30 @@
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
       if (seq !== sabrSequence) return;
+      const fallback = getTunifyTransport().fallbackPlayTrack;
+      if (fallback) {
+        try {
+          const nextState = await fallback(track);
+          if (seq !== sabrSequence) return;
+          if (nextState) {
+            playback = nextState;
+            globalError = "";
+            if (!nextState.incognito) {
+              historyTracks = await tunifyApi.listHistory(30);
+            }
+            return;
+          }
+        } catch (fbErr) {
+          const fbMsg = fbErr instanceof Error ? fbErr.message : String(fbErr);
+          globalError = fbMsg;
+          try {
+            playback = await tunifyApi.reportPlaybackError(track.id, fbMsg);
+          } catch {
+            // ignore secondary reporting failure
+          }
+          return;
+        }
+      }
       const msg = e instanceof Error ? e.message : String(e);
       globalError = msg;
       try {
@@ -696,6 +742,16 @@
     } catch (e) {
       globalError = String(e);
     }
+  }
+
+  async function playShuffledList(tracks: Track[]) {
+    if (tracks.length === 0) return;
+    const shuffled = [...tracks];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    await playFromList(shuffled, 0);
   }
 
   async function handleStartRadio(track: Track) {
@@ -973,17 +1029,43 @@
     }
   }
 
-  async function handleImportYtPlaylist(urlOrId: string) {
-    if (!urlOrId.trim()) return;
+  function isSpotifyPlaylistInput(raw: string): boolean {
+    const trimmed = raw.trim().toLowerCase();
+    return (
+      trimmed.startsWith("spotify:playlist:") ||
+      trimmed.includes("open.spotify.com/") ||
+      trimmed.includes("play.spotify.com/") ||
+      trimmed.includes("spotify.link/") ||
+      trimmed.includes("spoti.fi/")
+    );
+  }
+
+  async function handleImportPlaylist(urlOrId: string): Promise<boolean> {
+    const trimmed = urlOrId.trim();
+    if (!trimmed) return false;
     libraryBusy = true;
     globalError = "";
     try {
-      const detail = await tunifyApi.importYoutubePlaylist(urlOrId.trim());
-      playlists = await tunifyApi.listPlaylists();
-      selectedPlaylist = detail;
-      crateFilter = "playlists";
+      if (isSpotifyPlaylistInput(trimmed)) {
+        const result = await tunifyApi.importSpotifyPlaylist(trimmed);
+        playlists = await tunifyApi.listPlaylists();
+        selectedPlaylist = result.detail;
+        crateFilter = "playlists";
+        spotifyImportReport = result;
+        showToast(
+          `Imported ${result.matched_count}/${result.source_total} Spotify tracks`,
+        );
+      } else {
+        const detail = await tunifyApi.importYoutubePlaylist(trimmed);
+        playlists = await tunifyApi.listPlaylists();
+        selectedPlaylist = detail;
+        crateFilter = "playlists";
+        spotifyImportReport = null;
+      }
+      return true;
     } catch (e) {
       globalError = String(e);
+      return false;
     } finally {
       libraryBusy = false;
     }
@@ -1037,6 +1119,7 @@
 <div
   class="studio-shell"
   role="application"
+  style={bannerOffsetPx > 0 ? `--banner-offset: ${bannerOffsetPx}px;` : undefined}
   oncontextmenu={(e) => {
     e.preventDefault();
     if (isTouchLayout()) return;
@@ -1144,11 +1227,50 @@
   </header>
 
   {#if globalError}
-    <div class="banner-err">
-      <span>{globalError}</span>
-      <button type="button" onclick={() => (globalError = "")}>
-        <X size={14} />
-      </button>
+    <div class="banner-wrap" bind:clientHeight={bannerHeight}>
+      <div class="banner-err" role="alert" aria-live="assertive">
+        <span class="banner-icon" aria-hidden="true">
+          <AlertTriangle size={14} />
+        </span>
+        <span class="banner-msg">{globalError}</span>
+        {#if isWebRuntime}
+          <a class="banner-dl-link" href="/#download">
+            <Download size={12} />
+            <span>Get App</span>
+          </a>
+        {/if}
+        <button
+          type="button"
+          class="notice-close"
+          onclick={() => (globalError = "")}
+          aria-label="Dismiss error"
+        >
+          <X size={14} />
+        </button>
+      </div>
+    </div>
+  {:else if isWebRuntime && webAppNoticeOpen}
+    <div class="banner-wrap" bind:clientHeight={bannerHeight}>
+      <div class="banner-notice" role="status">
+        <span class="banner-icon info" aria-hidden="true">
+          <Info size={14} />
+        </span>
+        <span class="notice-text">
+          Web preview uses YouTube embed limits. Download the Tunify app for unlimited plays &amp; offline cache.
+        </span>
+        <a class="banner-dl-link" href="/#download">
+          <Download size={12} />
+          <span>Download App</span>
+        </a>
+        <button
+          type="button"
+          class="notice-close"
+          onclick={dismissWebNotice}
+          aria-label="Dismiss web app notice"
+        >
+          <X size={13} />
+        </button>
+      </div>
     </div>
   {/if}
 
@@ -1161,17 +1283,24 @@
         sourceTracks={deckTracks}
         {likedIds}
         {playlists}
+        selectedPlaylistId={selectedPlaylist?.playlist.id}
         {lyrics}
         lyricsOpen={deckLyricsOpen}
         {lyricsLoading}
         aiEnabled={settings.ai_enabled}
-        {homeLoading}
         {libraryBusy}
         {sleepLabel}
         sleepActive={sleepTimer.kind !== "off"}
         onSelectSource={(s) => {
           getTunifyTransport().triggerHaptic?.("selection");
           deckSource = s;
+        }}
+        onSelectPlaylist={async (pid) => {
+          selectedPlaylist = await tunifyApi.getPlaylistDetail(pid);
+        }}
+        onOpenLibrary={() => {
+          crateFilter = "playlists";
+          activeTab = "library";
         }}
         onPlayFromList={playFromList}
         onTogglePlayPause={handleTogglePlayPause}
@@ -1204,13 +1333,14 @@
         {playlists}
         {selectedPlaylist}
         {libraryBusy}
-        loading={homeLoading}
+        {spotifyImportReport}
         onChangeFilter={(f) => (crateFilter = f)}
         onSelectPlaylist={async (pid) => {
           selectedPlaylist = await tunifyApi.getPlaylistDetail(pid);
         }}
         onCreatePlaylist={handleCreatePlaylist}
-        onImportYoutubePlaylist={handleImportYtPlaylist}
+        onImportPlaylist={handleImportPlaylist}
+        onDismissSpotifyReport={() => (spotifyImportReport = null)}
         onDeletePlaylist={async (pid) => {
           await tunifyApi.deletePlaylist(pid);
           if (selectedPlaylist?.playlist.id === pid) selectedPlaylist = null;
@@ -1219,6 +1349,7 @@
         }}
         onRemovePlaylistTrack={handleRemovePlaylistTrack}
         onPlayFromList={playFromList}
+        onShufflePlay={playShuffledList}
         onToggleLike={handleToggleLike}
         onStartRadio={handleStartRadio}
         onContextTrack={(t, list, idx, x, y) => openTrackContext(t, list, idx, x, y)}
@@ -1228,11 +1359,16 @@
         <div class="panel-container narrow">
           <AiStudioPanel
             {likedIds}
+            modelName={settings.ai_model}
             onPlayList={playFromList}
             onEnqueue={(t, next) => tunifyApi.enqueueTrack(t, next).then((s) => (playback = s))}
             onToggleLike={handleToggleLike}
             onStartRadio={handleStartRadio}
-            onPlaylistCreated={refreshLibrary}
+            onPlaylistCreated={async () => {
+              await refreshLibrary();
+              showToast("Saved AI playlist to library");
+            }}
+            onBack={() => (activeTab = "deck")}
           />
         </div>
       </div>
@@ -1246,6 +1382,7 @@
             onClearCache={async () => {
               await tunifyApi.clearAudioCache();
               await refreshInspector();
+              showToast("Audio cache purged");
             }}
             onBack={() => (activeTab = "deck")}
           />
@@ -1265,6 +1402,7 @@
               settings = next;
               if (!next.ai_enabled && activeTab === "ai") activeTab = "deck";
             }}
+            onNotify={(msg) => showToast(msg)}
             onLibraryChanged={refreshLibrary}
             onFactoryReset={async (defaults, pb) => {
               sabrSequence++;
@@ -1290,6 +1428,55 @@
           />
         </div>
       </div>
+    {:else}
+      <TurntableStage
+        {playback}
+        {audioLevel}
+        source={deckSource}
+        sourceTracks={deckTracks}
+        {likedIds}
+        {playlists}
+        selectedPlaylistId={selectedPlaylist?.playlist.id}
+        {lyrics}
+        lyricsOpen={deckLyricsOpen}
+        {lyricsLoading}
+        aiEnabled={settings.ai_enabled}
+        {libraryBusy}
+        {sleepLabel}
+        sleepActive={sleepTimer.kind !== "off"}
+        onSelectSource={(s) => {
+          getTunifyTransport().triggerHaptic?.("selection");
+          deckSource = s;
+        }}
+        onSelectPlaylist={async (pid) => {
+          selectedPlaylist = await tunifyApi.getPlaylistDetail(pid);
+        }}
+        onOpenLibrary={() => {
+          crateFilter = "playlists";
+          activeTab = "library";
+        }}
+        onPlayFromList={playFromList}
+        onTogglePlayPause={handleTogglePlayPause}
+        onPrevious={handlePreviousTrack}
+        onNext={handleNextTrack}
+        onToggleShuffle={handleToggleShuffle}
+        onCycleRepeat={handleCycleRepeat}
+        onSeek={(secs: number) => tunifyApi.seekTo(secs).then((s) => (playback = s))}
+        onEnqueue={handleEnqueueTrack}
+        onRemoveQueueItem={handleRemoveFromQueue}
+        onMoveQueueItem={handleMoveQueueItem}
+        onClearQueue={handleClearQueue}
+        onSaveQueueAsPlaylist={handleSaveQueueAsPlaylist}
+        onToggleLike={handleToggleLike}
+        onStartRadio={handleStartRadio}
+        onAddToPlaylist={handleAddToPlaylist}
+        onToggleLyrics={() => {
+          getTunifyTransport().triggerHaptic?.("selection");
+          deckLyricsOpen = !deckLyricsOpen;
+        }}
+        onSelectSleepTimer={setSleepTimer}
+        onContextTrack={openTrackContext}
+      />
     {/if}
   </main>
 
@@ -1426,8 +1613,11 @@
         type="button"
         class="power-dial"
         class:lit={playback.status === "playing"}
+        class:active={activeTab === "inspector"}
         onclick={openInspector}
-        data-tip="Inspector"
+        data-tip="Signal Inspector"
+        aria-label="Signal Inspector"
+        aria-pressed={activeTab === "inspector"}
       >
         <Activity size={13} />
       </button>
@@ -1450,7 +1640,12 @@
   {/if}
 
   {#if toast}
-    <div class="studio-toast" role="status" aria-live="polite">
+    <div
+      class="studio-toast"
+      class:above-mini={activeTab !== "deck" && !miniDismissed}
+      role="status"
+      aria-live="polite"
+    >
       <span class="toast-msg">{toast.message}</span>
       {#if toast.actionLabel && toast.onAction}
         <button
@@ -1465,6 +1660,14 @@
           {toast.actionLabel}
         </button>
       {/if}
+      <button
+        type="button"
+        class="toast-close"
+        onclick={dismissToast}
+        aria-label="Dismiss notification"
+      >
+        <X size={12} />
+      </button>
     </div>
   {/if}
 
@@ -1822,23 +2025,99 @@
     color: #ffffff;
   }
 
-  .banner-err {
+  .banner-wrap {
     position: absolute;
-    top: calc(58px + env(safe-area-inset-top, 0px));
+    top: calc(56px + env(safe-area-inset-top, 0px));
     left: 50%;
     transform: translateX(-50%);
-    max-width: calc(100vw - 28px);
+    width: min(720px, calc(100vw - 24px));
     z-index: 35;
-    border-radius: 999px;
-    background: rgba(24, 14, 15, 0.94);
-    border: 1px solid rgba(235, 50, 35, 0.5);
-    color: #fca5a5;
-    padding: 6px 14px;
     display: flex;
-    gap: 10px;
+    justify-content: center;
+    pointer-events: none;
+  }
+
+  .banner-err,
+  .banner-notice {
+    pointer-events: auto;
+    width: fit-content;
+    max-width: 100%;
+    border-radius: 12px;
+    backdrop-filter: blur(14px);
+    padding: 7px 10px 7px 12px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 10px;
     align-items: center;
     font-size: 12px;
-    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
+    line-height: 1.4;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.48);
+  }
+
+  .banner-err {
+    background: rgba(28, 13, 15, 0.96);
+    border: 1px solid var(--danger-border);
+    color: var(--danger-text);
+  }
+
+  .banner-notice {
+    background: rgba(18, 20, 26, 0.96);
+    border: 1px solid var(--info-border);
+    color: var(--deck-text);
+  }
+
+  .banner-icon {
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    color: var(--danger);
+  }
+
+  .banner-icon.info {
+    color: var(--info);
+  }
+
+  .banner-msg,
+  .notice-text {
+    flex: 1 1 200px;
+    min-width: 0;
+    word-break: break-word;
+  }
+
+  .banner-dl-link {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 600;
+    text-decoration: none;
+    transition: background-color 140ms ease;
+  }
+
+  .banner-dl-link:hover {
+    background: var(--accent-hover);
+  }
+
+  .notice-close {
+    flex-shrink: 0;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: inherit;
+    opacity: 0.72;
+    transition: opacity 120ms ease, background-color 120ms ease;
+  }
+
+  .notice-close:hover {
+    opacity: 1;
+    background: rgba(255, 255, 255, 0.1);
   }
 
   .stage-viewport {
@@ -1851,7 +2130,7 @@
   .panel-scroll {
     height: 100%;
     overflow-y: auto;
-    padding: 68px 28px 26px;
+    padding: calc(68px + var(--banner-offset, 0px)) 28px 26px;
   }
 
   .panel-container {
@@ -1869,7 +2148,7 @@
   /* Bottom Analog Console */
   .analog-console {
     grid-row: 2;
-    background: #101114;
+    background: var(--deck-bg);
     border-top: 1px solid var(--deck-border);
     display: flex;
     align-items: center;
@@ -2000,6 +2279,15 @@
       inset 0 1px 2px rgba(255, 255, 255, 0.12);
   }
 
+  .power-dial.active {
+    color: #ffffff;
+    border-color: var(--accent);
+    background: radial-gradient(circle at 35% 30%, rgba(235, 50, 35, 0.42), #181014);
+    box-shadow:
+      0 0 16px rgba(235, 50, 35, 0.45),
+      inset 0 1px 2px rgba(255, 255, 255, 0.16);
+  }
+
   :global(.spin) {
     animation: spin 1s linear infinite;
   }
@@ -2026,12 +2314,12 @@
     display: inline-flex;
     align-items: center;
     gap: 10px;
-    max-width: calc(100vw - 28px);
-    padding: 8px 14px;
+    max-width: min(460px, calc(100vw - 24px));
+    padding: 8px 10px 8px 14px;
     border-radius: 999px;
     background: rgba(16, 17, 22, 0.96);
     backdrop-filter: blur(14px);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 1px solid var(--deck-border-strong);
     box-shadow: 0 14px 32px rgba(0, 0, 0, 0.54);
     color: var(--deck-text);
     font-size: 12px;
@@ -2040,9 +2328,13 @@
   }
 
   .toast-msg {
-    white-space: nowrap;
+    min-width: 0;
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
   }
 
   .toast-action {
@@ -2052,9 +2344,25 @@
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    padding: 2px 6px;
+    padding: 2px 7px;
     border-radius: 999px;
     background: var(--accent-soft);
+  }
+
+  .toast-close {
+    flex-shrink: 0;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--deck-muted);
+    transition: color 120ms ease, background-color 120ms ease;
+  }
+
+  .toast-close:hover {
+    color: var(--deck-text);
+    background: rgba(255, 255, 255, 0.1);
   }
 
   @keyframes toast-in {
@@ -2115,7 +2423,7 @@
     }
 
     .panel-scroll {
-      padding: calc(64px + env(safe-area-inset-top, 0px)) 14px 20px;
+      padding: calc(64px + env(safe-area-inset-top, 0px) + var(--banner-offset, 0px)) 14px 20px;
       overflow-x: hidden;
       overscroll-behavior: contain;
     }
@@ -2167,6 +2475,10 @@
       bottom: calc(76px + env(safe-area-inset-bottom, 0px));
     }
 
+    .studio-toast.above-mini {
+      bottom: calc(174px + env(safe-area-inset-bottom, 0px));
+    }
+
     .console-left {
       width: 100%;
       justify-content: space-between;
@@ -2207,8 +2519,8 @@
       justify-content: space-around;
       gap: 4px;
       padding: 6px 10px max(8px, env(safe-area-inset-bottom, 0px));
-      background: #0b0c0f;
-      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      background: var(--deck-bg);
+      border-top: 1px solid var(--deck-border);
       z-index: 26;
     }
 

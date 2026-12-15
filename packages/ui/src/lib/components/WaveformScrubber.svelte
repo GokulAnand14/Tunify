@@ -46,6 +46,11 @@
     return out;
   });
 
+  let hoveredSegment = $derived.by(() => {
+    if (hoverRatio === null || durationSecs <= 0 || sponsorSegments.length === 0) return null;
+    const secs = hoverRatio * durationSecs;
+    return sponsorSegments.find((seg) => secs >= seg.start_secs && secs <= seg.end_secs) ?? null;
+  });
   let safeDuration = $derived(Math.max(durationSecs, 1));
   let activeRatio = $derived(
     dragging ? dragRatio : Math.min(Math.max(positionSecs / safeDuration, 0), 1),
@@ -130,8 +135,12 @@
     {/if}
 
     {#if hoverRatio !== null && !disabled && durationSecs > 0}
-      <span class="hover-tip mono" style={`left:${hoverRatio * 100}%`}>
-        {formatDuration(hoverRatio * durationSecs)}
+      <span
+        class="hover-tip mono"
+        class:has-sb={Boolean(hoveredSegment)}
+        style={`left: clamp(32px, ${hoverRatio * 100}%, calc(100% - 32px));`}
+      >
+        {formatDuration(hoverRatio * durationSecs)}{#if hoveredSegment} · skip [{hoveredSegment.category}]{/if}
       </span>
     {/if}
   </div>
@@ -211,14 +220,21 @@
     position: absolute;
     bottom: 34px;
     transform: translateX(-50%);
-    background: #0c0d10;
-    color: #f2efe9;
+    background: rgba(14, 15, 19, 0.96);
+    color: var(--deck-text);
     border: 1px solid var(--deck-border-strong);
-    border-radius: 4px;
-    padding: 2px 6px;
+    border-radius: 6px;
+    padding: 3px 7px;
     font-size: 10.5px;
     pointer-events: none;
     white-space: nowrap;
+    z-index: 6;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+  }
+
+  .hover-tip.has-sb {
+    border-color: rgba(251, 191, 36, 0.55);
+    color: #fde68a;
   }
 
   @media (hover: none), (max-width: 900px) {

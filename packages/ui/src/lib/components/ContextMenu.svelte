@@ -74,11 +74,8 @@
   let showPlaylists = $state(false);
   let clampedPos = $state({ left: 0, top: 0 });
 
-  $effect(() => {
-    menu;
-    showPlaylists = false;
+  function clampToViewport() {
     if (!menu) return;
-
     queueMicrotask(() => {
       const w = menuEl?.offsetWidth ?? 232;
       const h = menuEl?.offsetHeight ?? 280;
@@ -87,6 +84,17 @@
       const top = Math.max(pad, Math.min(menu.y, window.innerHeight - h - pad));
       clampedPos = { left, top };
     });
+  }
+
+  $effect(() => {
+    menu;
+    showPlaylists = false;
+    clampToViewport();
+  });
+
+  $effect(() => {
+    void showPlaylists;
+    if (menu) clampToViewport();
   });
 
   async function copyTrackInfo(track: Track) {
@@ -353,11 +361,13 @@
   .ctx-menu {
     position: fixed;
     width: 228px;
+    max-height: calc(100dvh - 20px);
+    overflow-y: auto;
     padding: 6px;
     border-radius: 12px;
-    background: rgba(15, 16, 20, 0.94);
+    background: rgba(15, 16, 20, 0.96);
     backdrop-filter: blur(18px);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    border: 1px solid var(--deck-border-strong);
     box-shadow: 0 22px 54px rgba(0, 0, 0, 0.65);
     display: flex;
     flex-direction: column;
@@ -395,7 +405,7 @@
   .ctx-title {
     font-size: 12px;
     font-weight: 600;
-    color: #f2efe9;
+    color: var(--deck-text);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -403,7 +413,7 @@
 
   .ctx-sub {
     font-size: 10.5px;
-    color: #7f8590;
+    color: var(--deck-muted);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -442,7 +452,7 @@
     font-size: 10px;
     padding: 1px 5px;
     border-radius: 4px;
-    color: #7f8590;
+    color: var(--deck-muted);
     background: rgba(255, 255, 255, 0.07);
   }
 
@@ -471,7 +481,7 @@
     overflow-y: auto;
   }
 
-  @media (hover: none), (max-width: 720px) {
+  @media (hover: none), (max-width: 900px) {
     .ctx-backdrop {
       background: rgba(6, 7, 10, 0.58);
       backdrop-filter: blur(4px);

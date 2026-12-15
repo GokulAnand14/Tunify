@@ -1,4 +1,10 @@
-import type { AudioLevel, PlaybackState } from "@tunify/shared-types";
+import type {
+  AudioLevel,
+  PlaybackState,
+  Track,
+  UpdateDownloadProgress,
+  UpdateInfo,
+} from "@tunify/shared-types";
 
 export type DeckTheme = "paper" | "crimson" | "noir";
 export type HapticStyle = "light" | "medium" | "selection";
@@ -28,6 +34,23 @@ export interface TunifyTransport {
   triggerHaptic?(style: HapticStyle): void;
   registerBackHandler?(handler: () => boolean): () => void;
   setupMobileAudio?(options: MobileAudioOptions): MobileAudioController;
+  isAudioCached?(videoId: string): Promise<boolean>;
+  ingestAudioBytes?(videoId: string, ext: string, bytes: Uint8Array): Promise<void>;
+  beginStreamSession?(
+    videoId: string,
+    mimeCodec: string,
+    meta: { codec: string; bitrateKbps: number; sourceHost: string },
+  ): boolean;
+  pushStreamChunk?(videoId: string, chunk: Uint8Array): Promise<void> | void;
+  finishStreamSession?(videoId: string, fullBytes: Uint8Array, ext: string): Promise<void>;
+  abortStreamSession?(videoId: string): void;
+  fallbackPlayTrack?(track: Track): Promise<PlaybackState | null>;
+  checkForDesktopUpdate?(): Promise<UpdateInfo | null>;
+  installDesktopUpdate?(onProgress?: (progress: UpdateDownloadProgress) => void): Promise<void>;
+  installAppUpdate?(
+    info: UpdateInfo,
+    onProgress?: (progress: UpdateDownloadProgress) => void,
+  ): Promise<void>;
 }
 
 const fallbackTransport: TunifyTransport = {

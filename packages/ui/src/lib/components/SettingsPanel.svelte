@@ -1,17 +1,26 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import {
     AlertOctagon,
+    AlertTriangle,
     ArrowLeft,
     Check,
+    CheckCircle2,
+    ChevronDown,
+    ChevronUp,
     Download,
+    Eye,
+    EyeOff,
     History,
+    Info,
     KeyRound,
     Library,
+    LoaderCircle,
     RefreshCw,
-    Save,
+    RotateCcw,
     Trash2,
     Upload,
+    X,
   } from "lucide-svelte";
   import type {
     AppSettings,
@@ -35,6 +44,7 @@
     onOpenUpdate?: () => void;
     onThemeChange: (next: DeckTheme) => void;
     onSaved: (next: AppSettings) => void;
+    onNotify?: (message: string) => void;
     onLibraryChanged: () => Promise<void> | void;
     onFactoryReset?: (defaults: AppSettings, playback: PlaybackState) => Promise<void> | void;
     onBack?: () => void;
@@ -48,6 +58,7 @@
     onOpenUpdate,
     onThemeChange,
     onSaved,
+    onNotify,
     onLibraryChanged,
     onFactoryReset,
     onBack,
@@ -83,25 +94,47 @@
     { id: "low", label: "Low", note: "Data saver" },
   ];
 
-  const CACHE_PRESETS = [512, 1024, 4096];
+  const CACHE_PRESETS = [512, 1024, 2048, 4096];
+  const DEFAULT_AI_MODEL = "minimaxai/minimax-m3.1-flash";
+  const DEFAULT_AI_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions";
   const isMobile = isMobileRuntime();
 
   let aiEnabled = $state(false);
-  let aiModel = $state("minimaxai/minimax-m3.1-flash");
-  let aiEndpoint = $state("https://integrate.api.nvidia.com/v1/chat/completions");
+  let aiModel = $state(DEFAULT_AI_MODEL);
+  let aiEndpoint = $state(DEFAULT_AI_ENDPOINT);
   let sponsorblock = $state(true);
   let quality = $state<AudioQuality>("high");
   let cacheMaxMb = $state(1024);
   let apiKeyInput = $state("");
+  let showApiKey = $state(false);
+  let showAiAdvanced = $state(false);
+
   let statusMsg = $state("");
   let errorMsg = $state("");
   let busy = $state(false);
+  let syncState = $state<"saved" | "saving" | "error">("saved");
 
   let pendingDanger = $state<DangerActionKind>(null);
   let dangerBusy = $state(false);
   let appVersion = $state("0.1.0");
   let checkingUpdates = $state(false);
   let updateNote = $state("");
+
+  let saveSeq = 0;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSyncedKey = "";
+
+  function settingsFingerprint(s: AppSettings): string {
+    return JSON.stringify([
+      s.ai_enabled,
+      s.nvidia_api_key_set,
+      s.ai_model,
+      s.ai_endpoint,
+      s.sponsorblock_enabled,
+      s.preferred_audio_quality,
+      s.cache_max_mb,
+    ]);
+  }
 
   onMount(() => {
     void tunifyApi
@@ -110,6 +143,10 @@
         if (v) appVersion = v;
       })
       .catch(() => {});
+  });
+
+  onDestroy(() => {
+    if (debounceTimer) clearTimeout(debounceTimer);
   });
 
   async function checkUpdates() {
@@ -179,39 +216,96 @@
   });
 
   $effect(() => {
+    const incomingKey = settingsFingerprint(settings);
+    if (incomingKey === lastSyncedKey) return;
+    lastSyncedKey = incomingKey;
     aiEnabled = settings.ai_enabled;
-    aiModel = settings.ai_model;
-    aiEndpoint = settings.ai_endpoint;
+    aiModel = settings.ai_model || DEFAULT_AI_MODEL;
+    aiEndpoint = settings.ai_endpoint || DEFAULT_AI_ENDPOINT;
     sponsorblock = settings.sponsorblock_enabled;
     quality = settings.preferred_audio_quality;
     cacheMaxMb = settings.cache_max_mb;
   });
 
-  async function save() {
-    busy = true;
-    statusMsg = "";
+  async function persistSettings(opts?: {
+    apiKey?: string;
+    toast?: string;
+    status?: string;
+  }) {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+
+    const clampedCache = Math.max(64, Math.min(20480, Math.round(Number(cacheMaxMb) || 1024)));
+    cacheMaxMb = clampedCache;
+    const cleanModel = aiModel.trim() || DEFAULT_AI_MODEL;
+    const cleanEndpoint = aiEndpoint.trim() || DEFAULT_AI_ENDPOINT;
+    aiModel = cleanModel;
+    aiEndpoint = cleanEndpoint;
+
+    const payload: AppSettings = {
+      ai_enabled: aiEnabled,
+      nvidia_api_key_set: settings.nvidia_api_key_set,
+      ai_model: cleanModel,
+      ai_endpoint: cleanEndpoint,
+      sponsorblock_enabled: sponsorblock,
+      preferred_audio_quality: quality,
+      cache_max_mb: clampedCache,
+    };
+
+    const keyToSave = opts?.apiKey?.trim() || undefined;
+    const seq = ++saveSeq;
+    syncState = "saving";
     errorMsg = "";
+
     try {
-      const updated = await tunifyApi.updateSettings(
-        {
-          ai_enabled: aiEnabled,
-          nvidia_api_key_set: settings.nvidia_api_key_set,
-          ai_model: aiModel.trim(),
-          ai_endpoint: aiEndpoint.trim(),
-          sponsorblock_enabled: sponsorblock,
-          preferred_audio_quality: quality,
-          cache_max_mb: Number(cacheMaxMb) || 1024,
-        },
-        apiKeyInput.trim() || undefined,
-      );
-      apiKeyInput = "";
+      const updated = await tunifyApi.updateSettings(payload, keyToSave);
+      if (seq !== saveSeq) return;
+      lastSyncedKey = settingsFingerprint(updated);
+      if (keyToSave) apiKeyInput = "";
       onSaved(updated);
-      statusMsg = "Settings saved.";
+      syncState = "saved";
+      if (opts?.status) statusMsg = opts.status;
+      if (opts?.toast) onNotify?.(opts.toast);
     } catch (e) {
+      if (seq !== saveSeq) return;
+      syncState = "error";
       errorMsg = String(e);
+    }
+  }
+
+  function scheduleTextAutoSave() {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    syncState = "saving";
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      void persistSettings();
+    }, 550);
+  }
+
+  async function applyApiKey() {
+    const trimmed = apiKeyInput.trim();
+    if (!trimmed || busy) return;
+    busy = true;
+    try {
+      await persistSettings({
+        apiKey: trimmed,
+        status: "NVIDIA API key saved locally.",
+        toast: "API key saved",
+      });
     } finally {
       busy = false;
     }
+  }
+
+  async function resetAiDefaults() {
+    aiModel = DEFAULT_AI_MODEL;
+    aiEndpoint = DEFAULT_AI_ENDPOINT;
+    await persistSettings({
+      status: "AI model & endpoint reset to defaults.",
+      toast: "AI defaults restored",
+    });
   }
 
   async function clearKey() {
@@ -219,8 +313,10 @@
     errorMsg = "";
     try {
       const updated = await tunifyApi.clearNvidiaApiKey();
+      lastSyncedKey = settingsFingerprint(updated);
       onSaved(updated);
       statusMsg = "NVIDIA NIM API key cleared.";
+      onNotify?.("NVIDIA NIM API key cleared");
     } catch (e) {
       errorMsg = String(e);
     } finally {
@@ -233,8 +329,12 @@
     statusMsg = "";
     errorMsg = "";
     try {
+      if (apiKeyInput.trim()) {
+        await persistSettings({ apiKey: apiKeyInput.trim() });
+      }
       const reply = await tunifyApi.aiTestConnection();
       statusMsg = `NVIDIA NIM response: ${reply}`;
+      onNotify?.("NVIDIA NIM connection verified");
     } catch (e) {
       errorMsg = String(e);
     } finally {
@@ -243,15 +343,21 @@
   }
 
   async function exportLibrary() {
-    const json = await tunifyApi.exportLibraryJson();
-    const blob = new Blob([json], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "tunify-library.json";
-    a.click();
-    URL.revokeObjectURL(url);
-    statusMsg = "Exported tunify-library.json";
+    errorMsg = "";
+    try {
+      const json = await tunifyApi.exportLibraryJson();
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "tunify-library.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      statusMsg = "Exported tunify-library.json";
+      onNotify?.("Exported tunify-library.json");
+    } catch (e) {
+      errorMsg = String(e);
+    }
   }
 
   async function importLibrary(ev: Event) {
@@ -263,6 +369,7 @@
       const count = await tunifyApi.importLibraryJson(text);
       await onLibraryChanged();
       statusMsg = `Imported ${count} items.`;
+      onNotify?.(`Imported ${count} items`);
     } catch (e) {
       errorMsg = String(e);
     } finally {
@@ -297,6 +404,7 @@
         }
         statusMsg = "All local Tunify data has been reset.";
       }
+      onNotify?.(statusMsg);
       pendingDanger = null;
     } catch (e) {
       errorMsg = String(e);
@@ -318,10 +426,26 @@
       </div>
 
       <div class="banner-actions">
-        <button type="button" class="pill-save" disabled={busy} onclick={save}>
-          <Save size={14} />
-          <span>Save changes</span>
-        </button>
+        {#if syncState === "saving"}
+          <span class="sync-pill saving mono">
+            <LoaderCircle size={12} class="spin" />
+            <span>SAVING</span>
+          </span>
+        {:else if syncState === "error"}
+          <button
+            type="button"
+            class="sync-pill err mono"
+            onclick={() => void persistSettings({ toast: "Settings saved" })}
+          >
+            <AlertTriangle size={12} />
+            <span>RETRY SAVE</span>
+          </button>
+        {:else}
+          <span class="sync-pill ok mono">
+            <Check size={12} />
+            <span>AUTO-SAVED</span>
+          </span>
+        {/if}
         {#if onBack}
           <button type="button" class="pill-back" onclick={onBack}>
             <ArrowLeft size={13} />
@@ -332,22 +456,62 @@
     </div>
   </div>
 
-  {#if statusMsg}
-    <p class="status-ok mono">{statusMsg}</p>
-  {/if}
-  {#if errorMsg}
-    <p class="status-err mono">{errorMsg}</p>
+  {#if statusMsg || errorMsg}
+    <div class="sticky-feedback">
+      {#if statusMsg}
+        <div class="info-box ok" role="status">
+          <span class="info-box-icon" aria-hidden="true">
+            <CheckCircle2 size={15} />
+          </span>
+          <div class="info-box-body">
+            <p class="info-box-copy mono">{statusMsg}</p>
+          </div>
+          <button
+            type="button"
+            class="info-box-close"
+            onclick={() => (statusMsg = "")}
+            aria-label="Dismiss status"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      {/if}
+      {#if errorMsg}
+        <div class="info-box err" role="alert">
+          <span class="info-box-icon" aria-hidden="true">
+            <AlertTriangle size={15} />
+          </span>
+          <div class="info-box-body">
+            <p class="info-box-copy mono">{errorMsg}</p>
+          </div>
+          <button
+            type="button"
+            class="info-box-close"
+            onclick={() => (errorMsg = "")}
+            aria-label="Dismiss error"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      {/if}
+    </div>
   {/if}
 
   <div class="studio-section">
-    <span class="sec-idx mono">01 // DECK FINISH</span>
+    <div class="sec-head">
+      <span class="sec-idx mono">01 // APPEARANCE</span>
+      <span class="sec-hint">Applies instantly</span>
+    </div>
     <div class="theme-grid">
       {#each DECK_THEMES as theme (theme.id)}
         <button
           type="button"
           class="theme-card"
           class:active={deckTheme === theme.id}
-          onclick={() => onThemeChange(theme.id)}
+          onclick={() => {
+            onThemeChange(theme.id);
+            onNotify?.(`Theme: ${theme.name}`);
+          }}
         >
           <span
             class="theme-chip"
@@ -365,17 +529,24 @@
   </div>
 
   <div class="studio-section">
-    <span class="sec-idx mono">02 // AUDIO &amp; CACHE</span>
+    <div class="sec-head">
+      <span class="sec-idx mono">02 // PLAYBACK &amp; STORAGE</span>
+      <span class="sec-hint">Auto-saved</span>
+    </div>
 
     <div class="control-block">
-      <span class="ctrl-label">Stream quality target</span>
+      <span class="ctrl-label">Audio stream quality</span>
       <div class="seg-group" role="radiogroup" aria-label="Audio stream quality">
         {#each QUALITY_OPTIONS as opt (opt.id)}
           <button
             type="button"
             class="seg-opt"
             class:selected={quality === opt.id}
-            onclick={() => (quality = opt.id)}
+            onclick={() => {
+              if (quality === opt.id) return;
+              quality = opt.id;
+              void persistSettings({ toast: `Stream quality: ${opt.label}` });
+            }}
           >
             <strong>{opt.label}</strong>
             <small>{opt.note}</small>
@@ -386,104 +557,252 @@
 
     <label class="switch-row">
       <span class="switch-copy">
-        <strong>SponsorBlock skip</strong>
-        <small>Automatically skip non-music intros, outros, and sponsor reads</small>
+        <strong>Skip non-music segments (SponsorBlock)</strong>
+        <small>Automatically skips spoken intros, outros, and sponsor reads during playback</small>
       </span>
-      <input type="checkbox" class="studio-switch" bind:checked={sponsorblock} />
+      <input
+        type="checkbox"
+        class="studio-switch"
+        bind:checked={sponsorblock}
+        onchange={() =>
+          void persistSettings({
+            toast: sponsorblock ? "SponsorBlock enabled" : "SponsorBlock paused",
+          })}
+      />
     </label>
 
     <div class="control-block">
       <div class="cache-head">
-        <span class="ctrl-label">Audio cache limit (MB)</span>
+        <span class="ctrl-label">Offline audio cache limit</span>
         <div class="preset-chips">
           {#each CACHE_PRESETS as mb (mb)}
+            {@const label = mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`}
             <button
               type="button"
               class="preset-chip mono"
               class:selected={Number(cacheMaxMb) === mb}
-              onclick={() => (cacheMaxMb = mb)}
+              onclick={() => {
+                cacheMaxMb = mb;
+                void persistSettings({ toast: `Cache limit: ${label}` });
+              }}
             >
-              {mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`}
+              {label}
             </button>
           {/each}
         </div>
       </div>
-      <input type="number" class="studio-input mono" min="64" max="20480" bind:value={cacheMaxMb} />
+      <div class="input-unit-row">
+        <input
+          type="number"
+          class="studio-input mono"
+          min="64"
+          max="20480"
+          bind:value={cacheMaxMb}
+          oninput={scheduleTextAutoSave}
+          onblur={() => void persistSettings()}
+          onkeydown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void persistSettings({ toast: `Cache limit: ${cacheMaxMb} MB` });
+            }
+          }}
+        />
+        <span class="unit-tag mono">MB (64–20,480)</span>
+      </div>
     </div>
   </div>
 
   <div class="studio-section">
-    <span class="sec-idx mono">03 // AI STUDIO (NVIDIA NIM)</span>
+    <div class="sec-head">
+      <span class="sec-idx mono">03 // AI STUDIO (OPTIONAL)</span>
+      <span class="sec-hint">{aiEnabled ? "Active" : "Off by default"}</span>
+    </div>
 
     <label class="switch-row">
       <span class="switch-copy">
-        <strong>Enable NVIDIA NIM assistant</strong>
-        <small>Unlocks natural-language playlist builder and optional lyric insights</small>
-      </span>
-      <input type="checkbox" class="studio-switch" bind:checked={aiEnabled} />
-    </label>
-
-    <div class="fields-grid">
-      <label class="control-block">
-        <span class="ctrl-label">Model ID</span>
-        <input type="text" class="studio-input mono" bind:value={aiModel} />
-      </label>
-
-      <label class="control-block">
-        <span class="ctrl-label">Endpoint URL</span>
-        <input type="text" class="studio-input mono" bind:value={aiEndpoint} />
-      </label>
-    </div>
-
-    <label class="control-block">
-      <span class="ctrl-label">
-        NVIDIA API Key
-        {#if settings.nvidia_api_key_set}
-          <em class="key-set mono">· stored locally</em>
-        {/if}
+        <strong>Enable AI playlist &amp; lyric assistant</strong>
+        <small>Unlocks AI Studio and lyric insights using your own NVIDIA NIM API key</small>
       </span>
       <input
-        type="password"
-        class="studio-input mono"
-        placeholder={settings.nvidia_api_key_set ? "Enter new key to replace" : "nvapi-..."}
-        bind:value={apiKeyInput}
+        type="checkbox"
+        class="studio-switch"
+        bind:checked={aiEnabled}
+        onchange={() =>
+          void persistSettings({
+            toast: aiEnabled ? "AI Studio enabled" : "AI Studio disabled",
+          })}
       />
     </label>
 
-    <div class="row-actions">
-      <button type="button" class="pill-btn" disabled={busy || !aiEnabled} onclick={testAi}>
-        <Check size={13} />
-        <span>Test connection</span>
-      </button>
-      {#if settings.nvidia_api_key_set}
-        <button type="button" class="pill-btn" disabled={busy} onclick={clearKey}>
-          <KeyRound size={13} />
-          <span>Clear key</span>
+    {#if aiEnabled}
+      <div class="control-block">
+        <span class="ctrl-label">
+          NVIDIA API Key
+          {#if settings.nvidia_api_key_set}
+            <em class="key-set mono">· stored locally</em>
+          {/if}
+        </span>
+        <form
+          class="key-row"
+          onsubmit={(e) => {
+            e.preventDefault();
+            void applyApiKey();
+          }}
+        >
+          <div class="key-input-wrap">
+            <input
+              type={showApiKey ? "text" : "password"}
+              class="studio-input mono key-input"
+              placeholder={settings.nvidia_api_key_set ? "Enter new key to replace" : "Paste nvapi-... key"}
+              bind:value={apiKeyInput}
+              onblur={() => {
+                if (apiKeyInput.trim()) void applyApiKey();
+              }}
+            />
+            <button
+              type="button"
+              class="eye-btn"
+              onclick={() => (showApiKey = !showApiKey)}
+              aria-label={showApiKey ? "Hide API key" : "Show API key"}
+            >
+              {#if showApiKey}
+                <EyeOff size={14} />
+              {:else}
+                <Eye size={14} />
+              {/if}
+            </button>
+          </div>
+          <button
+            type="submit"
+            class="pill-apply"
+            disabled={busy || !apiKeyInput.trim()}
+          >
+            <Check size={13} />
+            <span>Apply key</span>
+          </button>
+        </form>
+      </div>
+
+      <div class="row-actions">
+        <button
+          type="button"
+          class="pill-btn"
+          disabled={busy || (!settings.nvidia_api_key_set && !apiKeyInput.trim())}
+          onclick={testAi}
+        >
+          <Check size={13} />
+          <span>Test connection</span>
         </button>
+        {#if settings.nvidia_api_key_set}
+          <button type="button" class="pill-btn" disabled={busy} onclick={clearKey}>
+            <KeyRound size={13} />
+            <span>Clear key</span>
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="pill-btn adv-toggle"
+          aria-expanded={showAiAdvanced}
+          onclick={() => (showAiAdvanced = !showAiAdvanced)}
+        >
+          {#if showAiAdvanced}
+            <ChevronUp size={13} />
+          {:else}
+            <ChevronDown size={13} />
+          {/if}
+          <span>Model &amp; endpoint</span>
+        </button>
+      </div>
+
+      {#if showAiAdvanced}
+        <div class="advanced-box">
+          <div class="fields-grid">
+            <label class="control-block">
+              <span class="ctrl-label">Model ID</span>
+              <input
+                type="text"
+                class="studio-input mono"
+                bind:value={aiModel}
+                oninput={scheduleTextAutoSave}
+                onblur={() => void persistSettings()}
+              />
+            </label>
+
+            <label class="control-block">
+              <span class="ctrl-label">Endpoint URL</span>
+              <input
+                type="url"
+                class="studio-input mono"
+                bind:value={aiEndpoint}
+                oninput={scheduleTextAutoSave}
+                onblur={() => void persistSettings()}
+              />
+            </label>
+          </div>
+          <div class="adv-foot">
+            <button
+              type="button"
+              class="pill-btn"
+              onclick={() => void resetAiDefaults()}
+            >
+              <RotateCcw size={12} />
+              <span>Reset defaults</span>
+            </button>
+          </div>
+        </div>
       {/if}
-    </div>
+
+      <div class="info-box info">
+        <span class="info-box-icon" aria-hidden="true">
+          <Info size={14} />
+        </span>
+        <div class="info-box-body">
+          <p class="info-box-copy">
+            Your API key stays on this device and is only sent to your configured endpoint when you run AI Studio or Lyric Insights.
+          </p>
+        </div>
+      </div>
+    {:else}
+      <div class="info-box">
+        <span class="info-box-icon" aria-hidden="true">
+          <Info size={14} />
+        </span>
+        <div class="info-box-body">
+          <p class="info-box-copy">
+            Tunify sends zero AI requests while disabled. Turn this on whenever you want to add an NVIDIA NIM key.
+          </p>
+        </div>
+      </div>
+    {/if}
   </div>
 
   <div class="studio-section">
-    <span class="sec-idx mono">04 // LIBRARY BACKUP</span>
-    <div class="row-actions">
-      <button type="button" class="pill-btn" onclick={exportLibrary}>
-        <Download size={13} />
-        <span>Export JSON</span>
-      </button>
-      <label class="pill-btn upload-btn">
-        <Upload size={13} />
-        <span>Import JSON</span>
-        <input type="file" accept=".json,application/json" onchange={importLibrary} hidden />
-      </label>
+    <div class="sec-head">
+      <span class="sec-idx mono">04 // BACKUP &amp; UPDATES</span>
+      <span class="sec-hint mono">v{updateInfo?.current_version ?? appVersion}</span>
     </div>
-  </div>
 
-  <div class="studio-section">
-    <span class="sec-idx mono">05 // UPDATES</span>
     <div class="danger-row">
       <div class="danger-info">
-        <strong>Tunify v{updateInfo?.current_version ?? appVersion}</strong>
+        <strong>Library backup (JSON)</strong>
+        <span>Export or restore playlists, liked songs, and listening history</span>
+      </div>
+      <div class="row-actions">
+        <button type="button" class="pill-btn" onclick={exportLibrary}>
+          <Download size={13} />
+          <span>Export JSON</span>
+        </button>
+        <label class="pill-btn upload-btn">
+          <Upload size={13} />
+          <span>Import JSON</span>
+          <input type="file" accept=".json,application/json" onchange={importLibrary} hidden />
+        </label>
+      </div>
+    </div>
+
+    <div class="danger-row">
+      <div class="danger-info">
+        <strong>App updates</strong>
         <span>
           {#if updateNote}
             {updateNote}
@@ -512,7 +831,7 @@
   </div>
 
   <div class="studio-section danger-zone">
-    <span class="sec-idx danger mono">06 // DANGER ZONE</span>
+    <span class="sec-idx danger mono">05 // DANGER ZONE</span>
 
     <div class="danger-rows">
       <div class="danger-row">
@@ -602,7 +921,7 @@
     overflow: hidden;
     padding: 20px 22px;
     border-radius: 14px;
-    background: linear-gradient(135deg, #16181e 0%, #101114 100%);
+    background: linear-gradient(135deg, var(--deck-surface) 0%, var(--deck-bg) 100%);
     border: 1px solid var(--deck-border-strong);
   }
 
@@ -665,6 +984,150 @@
   .banner-actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .sync-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--deck-border);
+  }
+
+  .sync-pill.ok {
+    background: var(--signal-ok-soft);
+    border-color: var(--signal-ok-border);
+    color: var(--signal-ok-text);
+  }
+
+  .sync-pill.saving {
+    background: var(--info-soft);
+    border-color: var(--info-border);
+    color: var(--info-text);
+  }
+
+  .sync-pill.err {
+    background: var(--danger-soft);
+    border-color: var(--danger-border);
+    color: var(--danger-text);
+  }
+
+  .sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .sec-hint {
+    font-size: 11px;
+    color: var(--deck-muted);
+  }
+
+  .input-unit-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .input-unit-row .studio-input {
+    width: 140px;
+  }
+
+  .unit-tag {
+    font-size: 11px;
+    color: var(--deck-muted);
+  }
+
+  .key-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .key-input-wrap {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+  }
+
+  .key-input {
+    width: 100%;
+    padding-right: 36px;
+  }
+
+  .eye-btn {
+    position: absolute;
+    right: 6px;
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    color: var(--deck-muted);
+  }
+
+  .eye-btn:hover {
+    color: var(--deck-text);
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .pill-apply {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 8px 14px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #ffffff;
+    flex-shrink: 0;
+    transition: background-color 140ms ease;
+  }
+
+  .pill-apply:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+
+  .pill-apply:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .adv-toggle {
+    margin-left: auto;
+  }
+
+  .advanced-box {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.025);
+    border: 1px solid var(--deck-border);
+  }
+
+  .adv-foot {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .sticky-feedback {
+    position: sticky;
+    top: 8px;
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
     gap: 8px;
   }
 
@@ -715,7 +1178,7 @@
   }
 
   .studio-section {
-    background: #14161b;
+    background: var(--deck-surface);
     border: 1px solid var(--deck-border);
     border-radius: 12px;
     padding: 16px 18px;
@@ -747,7 +1210,7 @@
     gap: 11px;
     padding: 10px 12px;
     border-radius: 10px;
-    background: #0f1014;
+    background: var(--deck-bg);
     border: 1px solid var(--deck-border);
     text-align: left;
     transition: border-color 140ms ease, transform 120ms ease;
@@ -823,7 +1286,7 @@
     gap: 2px;
     padding: 9px 11px;
     border-radius: 9px;
-    background: #0f1014;
+    background: var(--deck-bg);
     border: 1px solid var(--deck-border);
     text-align: left;
     transition: border-color 140ms ease, background-color 140ms ease;
@@ -855,7 +1318,7 @@
     gap: 14px;
     padding: 10px 12px;
     border-radius: 9px;
-    background: #0f1014;
+    background: var(--deck-bg);
     border: 1px solid var(--deck-border);
     cursor: pointer;
   }
@@ -943,7 +1406,7 @@
   }
 
   .studio-input {
-    background: #0f1014;
+    background: var(--deck-bg);
     border: 1px solid var(--deck-border);
     border-radius: 8px;
     padding: 8px 11px;
@@ -973,8 +1436,8 @@
   }
 
   .danger-zone {
-    border-color: rgba(235, 50, 35, 0.28);
-    background: linear-gradient(180deg, rgba(235, 50, 35, 0.045) 0%, #14161b 100%);
+    border-color: var(--danger-border);
+    background: linear-gradient(180deg, rgba(235, 50, 35, 0.045) 0%, var(--deck-surface) 100%);
   }
 
   .danger-rows {
@@ -1051,26 +1514,6 @@
     background: #ef4444;
   }
 
-  .status-ok {
-    margin: 0;
-    font-size: 12px;
-    color: var(--signal-ok);
-    padding: 8px 12px;
-    border-radius: 8px;
-    background: var(--signal-ok-soft);
-    border: 1px solid rgba(34, 197, 94, 0.3);
-  }
-
-  .status-err {
-    margin: 0;
-    font-size: 12px;
-    color: #ff6b6b;
-    padding: 8px 12px;
-    border-radius: 8px;
-    background: rgba(239, 68, 68, 0.12);
-    border: 1px solid rgba(239, 68, 68, 0.35);
-  }
-
   @media (max-width: 600px) {
     .settings-banner {
       padding: 16px;
@@ -1082,8 +1525,27 @@
 
     .pill-save,
     .pill-back,
-    .pill-btn {
+    .pill-btn,
+    .pill-apply {
       min-height: 38px;
+    }
+
+    .key-row {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .pill-apply {
+      justify-content: center;
+    }
+
+    .adv-toggle {
+      margin-left: 0;
+    }
+
+    .input-unit-row .studio-input {
+      flex: 1;
+      width: auto;
     }
 
     .fields-grid {

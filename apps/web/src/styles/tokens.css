@@ -25,6 +25,7 @@
   --accent: #eb3223;
   --accent-hover: #ff4738;
   --accent-soft: rgba(235, 50, 35, 0.14);
+  --stage-highlight: #eb3223;
   --signal-ok: #16a34a;
   --signal-ok-soft: rgba(22, 163, 74, 0.14);
 }
@@ -55,6 +56,7 @@
   --accent: #eb3223;
   --accent-hover: #ff4738;
   --accent-soft: rgba(235, 50, 35, 0.16);
+  --stage-highlight: #eb3223;
   --signal-ok: #22c55e;
   --signal-ok-soft: rgba(34, 197, 94, 0.14);
 }
@@ -73,18 +75,19 @@
   --stage-card: rgba(16, 17, 20, 0.16);
   --stage-card-hover: rgba(16, 17, 20, 0.26);
   --stage-text: #ffffff;
-  --stage-muted: rgba(255, 255, 255, 0.8);
-  --stage-border: rgba(255, 255, 255, 0.24);
-  --stage-border-strong: rgba(255, 255, 255, 0.44);
+  --stage-muted: rgba(255, 255, 255, 0.92);
+  --stage-border: rgba(255, 255, 255, 0.28);
+  --stage-border-strong: rgba(255, 255, 255, 0.48);
   --stage-btn-bg: #ffffff;
   --stage-btn-text: #141518;
-  --stage-watermark: rgba(0, 0, 0, 0.1);
-  --stage-tick: rgba(255, 255, 255, 0.26);
+  --stage-watermark: rgba(0, 0, 0, 0.09);
+  --stage-tick: rgba(255, 255, 255, 0.28);
   --vignette: radial-gradient(ellipse 72% 76% at 58% 50%, transparent 46%, rgba(18, 4, 4, 0.44) 100%);
 
   --accent: #141518;
   --accent-hover: #24262b;
   --accent-soft: rgba(20, 21, 24, 0.18);
+  --stage-highlight: #ffffff;
   --signal-ok: #ffffff;
   --signal-ok-soft: rgba(255, 255, 255, 0.18);
 }

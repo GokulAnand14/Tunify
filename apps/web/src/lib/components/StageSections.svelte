@@ -19,8 +19,10 @@
     Disc3,
     Download,
     GitBranch,
+    Globe,
     Instagram,
     Monitor,
+    Play,
     Radio,
     ShieldCheck,
     Smartphone,
@@ -283,9 +285,14 @@
     </div>
 
     <div class="cta-row hero-reveal">
-      <button type="button" class="btn-stage-primary" onclick={() => onSelectSection(1)}>
-        <Download size={16} />
-        <span>Download Tunify</span>
+      <a class="btn-stage-primary" href="/play">
+        <Play size={16} />
+        <span>Try in Web Now</span>
+      </a>
+
+      <button type="button" class="btn-stage-ghost" onclick={() => onSelectSection(1)}>
+        <Download size={15} />
+        <span>Download App</span>
       </button>
 
       <button type="button" class="btn-stage-ghost" onclick={onToggleSpin}>
@@ -390,6 +397,38 @@
           <span class="dl-action">
             <Download size={14} />
             <span>{releases.androidLive ? "Download .apk" : "View .apk on Releases"}</span>
+          </span>
+        </div>
+      </a>
+
+      <a
+        class="pressing-card wide"
+        href="/play"
+        data-reveal
+        onpointerenter={(e) => handleCardHover(e.currentTarget, true)}
+        onpointerleave={(e) => handleCardHover(e.currentTarget, false)}
+      >
+        <div class="pressing-top">
+          <span class="platform-badge">
+            <Globe size={16} />
+            <span>WEB PLAYER</span>
+          </span>
+          <span class="ext-pill mono">BROWSER</span>
+        </div>
+
+        <div class="pressing-body">
+          <h3>Try Tunify in Web Now</h3>
+          <p>
+            Full Svelte 5 turntable deck running directly in your browser with IndexedDB playlists
+            &amp; audio cache, synced LRCLIB lyrics, SponsorBlock skipping, and opt-in AI Studio.
+          </p>
+        </div>
+
+        <div class="pressing-foot">
+          <span class="asset-meta mono">v1.0.0 (Beta) · No install required · Desktop &amp; mobile browsers</span>
+          <span class="dl-action">
+            <Play size={14} />
+            <span>Launch Web Player</span>
           </span>
         </div>
       </a>
@@ -681,7 +720,7 @@
   }
 
   .counter {
-    color: var(--accent);
+    color: var(--stage-highlight);
     font-weight: 700;
   }
 
@@ -708,7 +747,7 @@
     font-size: clamp(21px, 2.1vw, 29px);
     font-weight: 600;
     letter-spacing: -0.02em;
-    color: var(--accent);
+    color: var(--stage-highlight);
   }
 
   .lead-copy {
@@ -857,6 +896,10 @@
     border-color: var(--accent);
   }
 
+  .pressing-card.wide {
+    grid-column: 1 / -1;
+  }
+
   .pressing-top {
     display: flex;
     align-items: center;
@@ -929,7 +972,7 @@
     gap: 7px;
     font-weight: 700;
     font-size: 13px;
-    color: var(--accent);
+    color: var(--stage-highlight);
   }
 
   .release-footnote {
@@ -1159,7 +1202,7 @@
 
   .step-spec {
     font-size: 11px;
-    color: var(--accent);
+    color: var(--stage-highlight);
     font-weight: 600;
   }
 
@@ -1185,7 +1228,7 @@
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.12em;
-    color: var(--accent);
+    color: var(--stage-highlight);
   }
 
   .creator-name {

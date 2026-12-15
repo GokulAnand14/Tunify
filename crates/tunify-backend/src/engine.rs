@@ -11,7 +11,7 @@ use tunify_audio::{AudioCache, LocalProxyServer, StreamTarget};
 use tunify_core::{
     AiPlaylistSuggestion, AppSettings, AudioQuality, Database, LibraryExport, LyricsResult,
     PlaybackDispatch, PlaybackState, PlaybackStatus, Playlist, PlaylistDetail, QueueManager,
-    SearchSuggestions, StreamInfo, Track, TransparencySnapshot,
+    SearchSuggestions, SpotifyImportResult, StreamInfo, Track, TransparencySnapshot,
 };
 use tunify_lyrics::LyricsClient;
 use tunify_yt::YouTubeClient;
@@ -833,6 +833,43 @@ impl TunifyEngine {
                 .map_err(map_err)?;
         }
         self.db.get_playlist_detail(&created.id).map_err(map_err)
+    }
+
+    pub async fn import_spotify_playlist(
+        &self,
+        url_or_id: String,
+        playlist_name: Option<String>,
+    ) -> Result<SpotifyImportResult, String> {
+        let matched = self
+            .yt
+            .import_spotify_playlist(&url_or_id)
+            .await
+            .map_err(map_err)?;
+        let final_name = playlist_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(matched.name);
+        let created = self
+            .db
+            .create_playlist(
+                &final_name,
+                Some("Imported from Spotify (matched via YouTube Music)"),
+            )
+            .map_err(map_err)?;
+        for track in &matched.tracks {
+            self.db
+                .add_track_to_playlist(&created.id, track)
+                .map_err(map_err)?;
+        }
+        let detail = self.db.get_playlist_detail(&created.id).map_err(map_err)?;
+        let matched_count = detail.tracks.len();
+        Ok(SpotifyImportResult {
+            detail,
+            source_total: matched.source_total,
+            matched_count,
+            skipped_tracks: matched.skipped_tracks,
+            truncated_at_limit: matched.truncated_at_limit,
+        })
     }
 
     pub async fn play_track(

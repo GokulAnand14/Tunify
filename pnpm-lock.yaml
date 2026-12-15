@@ -59,6 +59,12 @@ importers:
       '@tauri-apps/plugin-opener':
         specifier: ^2.7.3
         version: 2.7.3
+      '@tauri-apps/plugin-process':
+        specifier: ^2.4.0
+        version: 2.4.0
+      '@tauri-apps/plugin-updater':
+        specifier: ^2.14.1
+        version: 2.14.1
       '@tunify/shared-types':
         specifier: workspace:*
         version: link:../../packages/shared-types
@@ -87,16 +93,28 @@ importers:
 
   apps/web:
     dependencies:
+      '@tunify/shared-types':
+        specifier: workspace:*
+        version: link:../../packages/shared-types
+      '@tunify/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
       animejs:
         specifier: ^5.0.1
         version: 5.0.1
       lucide-svelte:
         specifier: ^0.511.0
         version: 0.511.0(svelte@5.59.2)
+      youtubei.js:
+        specifier: ^18.3.0
+        version: 18.3.0
     devDependencies:
       '@sveltejs/vite-plugin-svelte':
         specifier: ^5.0.3
-        version: 5.1.1(svelte@5.59.2)(vite@6.4.6(@types/node@26.6.11))
+        version: 5.1.1(svelte@5.59.2)(vite@6.4.6(@types/node@22.20.8))
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
       svelte:
         specifier: ^5.28.0
         version: 5.59.2
@@ -108,7 +126,7 @@ importers:
         version: 5.9.3
       vite:
         specifier: ^6.3.0
-        version: 6.4.6(@types/node@26.6.11)
+        version: 6.4.6(@types/node@22.20.8)
 
   packages/shared-types:
     devDependencies:
@@ -640,11 +658,20 @@ packages:
   '@tauri-apps/plugin-opener@2.7.3':
     resolution: {integrity: sha512-Nm+v7vLBCDzYZxrmCJhpMgtPsPsKt5myMs7SMU/aBjPOmAFI1RrHfhMz7t5KlxjMOzRcelyNq1/j0pmC9SmBVA==}
 
+  '@tauri-apps/plugin-process@2.4.0':
+    resolution: {integrity: sha512-GddrmsSLAYrLa/yTXlXK/YRDzUgYeeOnUXTbiyvJWkmI424RmDPD3FVLeqcon7rv6O6ZfhBilcrHWnSo7o6hIQ==}
+
+  '@tauri-apps/plugin-updater@2.14.1':
+    resolution: {integrity: sha512-Hr7nlBm1wT6xbwzjZ/S36YULazu8MNlj5vvOwMl47fXI7HTa5Bjl1PbDEwVHaZTAKzE1VZsUy35UqnbrQxmYQw==}
+
   '@types/estree@1.0.11':
     resolution: {integrity: sha512-YBdNe5JcjYR0sPhJW1QIeRCmI11YhYvaRuGCs9+WCeTTb+Yhb2BE2XMe5/wAqF10FK5g3+q1PDhQABfT7aX0gg==}
 
   '@types/fs-extra@8.1.5':
     resolution: {integrity: sha512-0dzKcwO+S8s2kuF5Z9oUWatQJj5Uq/iqphEtE3GQJVRRYm/tD1LglU2UnXi2A8jLq5umkGouOXOR9y0n613ZwQ==}
+
+  '@types/node@22.20.8':
+    resolution: {integrity: sha512-HIbu2jGjtyPQptTmB/D/rtGXwdz5ZRxQ9AkMJCT/t7jNNg/+91X+pOBGV9/PC1Qt78QXrnptUfkssoDQyWgsAA==}
 
   '@types/node@26.6.11':
     resolution: {integrity: sha512-uUyQ2XLEz+EXh34lmS3GhKrkqn/8FU7KUiKRpk347At2bmnMVWss45yz8b4FG/tUtmV1tV/+TVkITItPROyeeQ==}
@@ -1085,6 +1112,9 @@ packages:
     engines: {node: '>=14.17'}
     hasBin: true
 
+  undici-types@6.21.0:
+    resolution: {integrity: sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==}
+
   undici-types@8.9.0:
     resolution: {integrity: sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==}
 
@@ -1496,12 +1526,34 @@ snapshots:
 
   '@sveltejs/load-config@0.2.3': {}
 
+  '@sveltejs/vite-plugin-svelte-inspector@4.0.1(@sveltejs/vite-plugin-svelte@5.1.1(svelte@5.59.2)(vite@6.4.6(@types/node@22.20.8)))(svelte@5.59.2)(vite@6.4.6(@types/node@22.20.8))':
+    dependencies:
+      '@sveltejs/vite-plugin-svelte': 5.1.1(svelte@5.59.2)(vite@6.4.6(@types/node@22.20.8))
+      debug: 4.4.3
+      svelte: 5.59.2
+      vite: 6.4.6(@types/node@22.20.8)
+    transitivePeerDependencies:
+      - supports-color
+
   '@sveltejs/vite-plugin-svelte-inspector@4.0.1(@sveltejs/vite-plugin-svelte@5.1.1(svelte@5.59.2)(vite@6.4.6(@types/node@26.6.11)))(svelte@5.59.2)(vite@6.4.6(@types/node@26.6.11))':
     dependencies:
       '@sveltejs/vite-plugin-svelte': 5.1.1(svelte@5.59.2)(vite@6.4.6(@types/node@26.6.11))
       debug: 4.4.3
       svelte: 5.59.2
       vite: 6.4.6(@types/node@26.6.11)
+    transitivePeerDependencies:
+      - supports-color
+
+  '@sveltejs/vite-plugin-svelte@5.1.1(svelte@5.59.2)(vite@6.4.6(@types/node@22.20.8))':
+    dependencies:
+      '@sveltejs/vite-plugin-svelte-inspector': 4.0.1(@sveltejs/vite-plugin-svelte@5.1.1(svelte@5.59.2)(vite@6.4.6(@types/node@22.20.8)))(svelte@5.59.2)(vite@6.4.6(@types/node@22.20.8))
+      debug: 4.4.3
+      deepmerge: 4.3.1
+      kleur: 4.1.5
+      magic-string: 0.30.21
+      svelte: 5.59.2
+      vite: 6.4.6(@types/node@22.20.8)
+      vitefu: 1.1.4(vite@6.4.6(@types/node@22.20.8))
     transitivePeerDependencies:
       - supports-color
 
@@ -1571,11 +1623,23 @@ snapshots:
     dependencies:
       '@tauri-apps/api': 2.13.0
 
+  '@tauri-apps/plugin-process@2.4.0':
+    dependencies:
+      '@tauri-apps/api': 2.13.0
+
+  '@tauri-apps/plugin-updater@2.14.1':
+    dependencies:
+      '@tauri-apps/api': 2.13.0
+
   '@types/estree@1.0.11': {}
 
   '@types/fs-extra@8.1.5':
     dependencies:
       '@types/node': 26.6.11
+
+  '@types/node@22.20.8':
+    dependencies:
+      undici-types: 6.21.0
 
   '@types/node@26.6.11':
     dependencies:
@@ -2012,6 +2076,8 @@ snapshots:
 
   typescript@5.9.3: {}
 
+  undici-types@6.21.0: {}
+
   undici-types@8.9.0: {}
 
   universalify@2.0.1: {}
@@ -2019,6 +2085,18 @@ snapshots:
   untildify@4.0.0: {}
 
   util-deprecate@1.0.2: {}
+
+  vite@6.4.6(@types/node@22.20.8):
+    dependencies:
+      esbuild: 0.25.12
+      fdir: 6.5.0(picomatch@4.0.7)
+      picomatch: 4.0.7
+      postcss: 8.5.34
+      rollup: 4.69.2
+      tinyglobby: 0.2.17
+    optionalDependencies:
+      '@types/node': 22.20.8
+      fsevents: 2.3.3
 
   vite@6.4.6(@types/node@26.6.11):
     dependencies:
@@ -2031,6 +2109,10 @@ snapshots:
     optionalDependencies:
       '@types/node': 26.6.11
       fsevents: 2.3.3
+
+  vitefu@1.1.4(vite@6.4.6(@types/node@22.20.8)):
+    optionalDependencies:
+      vite: 6.4.6(@types/node@22.20.8)
 
   vitefu@1.1.4(vite@6.4.6(@types/node@26.6.11)):
     optionalDependencies:

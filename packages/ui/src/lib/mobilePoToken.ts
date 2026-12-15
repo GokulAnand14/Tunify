@@ -1,11 +1,15 @@
+import { BotGuardClient, getChallenge } from "bgutils-js/botguard";
 import { base64ToU8 } from "bgutils-js/utils";
+import { WebPoMinter } from "bgutils-js/webpo";
 
 const REQUEST_KEY = "O43z0dpjhgX20SCx4KAo";
 const GOOG_API_KEY = "AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw";
 const MINTER_TTL_MS = 45 * 60 * 1000;
+const USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 interface MinterState {
-  mintCallback: (identifier: Uint8Array) => Promise<Uint8Array>;
+  minter: WebPoMinter;
   createdAt: number;
 }
 
@@ -27,102 +31,68 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
-function parseLooseJSON(looseJson: string): Record<string, unknown> {
-  const sanitized = looseJson.replace(/\\x([0-9A-Fa-f]{2})/g, (_m, hex) =>
-    String.fromCharCode(parseInt(hex, 16)),
-  );
-  let jsonStr = sanitized.replace(/,\s*([\]}])/g, "$1");
-  jsonStr = jsonStr.replace(/'((?:[^'\\]|\\[\s\S])*)'/g, (_m, inner) =>
-    JSON.stringify(inner.replace(/\\'/g, "'")),
-  );
-  jsonStr = jsonStr.replace(/([{,]\s*)([a-zA-Z0-9_$]+)\s*:/g, '$1"$2":');
-  const parsed = JSON.parse(jsonStr) as Record<string, unknown>;
-  for (const k of Object.keys(parsed)) {
-    const v = parsed[k];
-    if (typeof v === "string" && (v.trim().startsWith("{") || v.trim().startsWith("["))) {
-      try {
-        parsed[k] = JSON.parse(v);
-      } catch {
-        // preserve raw string
-      }
-    }
-  }
-  return parsed;
-}
+function createProxyFetch(proxyBaseUrl: string): typeof fetch {
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
 
-async function proxyFetchText(
-  proxyBaseUrl: string,
-  targetUrl: string,
-  method = "GET",
-  headers: Record<string, string> = {
-    accept: "*/*",
-    "accept-language": "en-US,en;q=0.7",
-  },
-  body?: string,
-): Promise<string> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12_000);
-  try {
-    const resp = await fetch(`${proxyBaseUrl}/yt-proxy`, {
+    const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    const hdrObj: Record<string, string> = {};
+    const srcHeaders = new Headers(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined),
+    );
+    srcHeaders.forEach((value, key) => {
+      hdrObj[key] = value;
+    });
+    if (!hdrObj["user-agent"] && !hdrObj["User-Agent"]) {
+      hdrObj["user-agent"] = USER_AGENT;
+    }
+
+    let body: BodyInit | undefined = init?.body ?? undefined;
+    if (body === undefined && input instanceof Request && method !== "GET" && method !== "HEAD") {
+      body = await input.clone().arrayBuffer();
+    }
+
+    return fetch(`${proxyBaseUrl}/yt-proxy`, {
       method: "POST",
       headers: {
-        "x-target-url": targetUrl,
+        "x-target-url": rawUrl,
         "x-target-method": method,
-        "x-target-headers": JSON.stringify(headers),
+        "x-target-headers": JSON.stringify(hdrObj),
       },
       body,
-      signal: controller.signal,
+      signal: init?.signal,
     });
-    if (!resp.ok) {
-      throw new Error(`Proxy HTTP ${resp.status} for ${targetUrl}`);
-    }
-    return await resp.text();
-  } finally {
-    clearTimeout(timer);
-  }
+  };
 }
 
 async function initMobileMinter(proxyBaseUrl: string): Promise<MinterState> {
-  const html = await proxyFetchText(proxyBaseUrl, "https://www.youtube.com/");
-  const ytCfgMatch = html.match(/ytcfg\.set\(({.+?})\);/s)?.[1];
-  if (ytCfgMatch) {
-    try {
-      (window as unknown as { yt?: { config_: unknown } }).yt = {
-        config_: JSON.parse(ytCfgMatch),
-      };
-    } catch {
-      // ignore non-critical ytcfg parse errors
-    }
-  }
+  const proxyFetch = createProxyFetch(proxyBaseUrl);
 
-  const attMatch = html.match(/window\.ytAtN\(\s*({[\s\S]*?})\s*\)/);
-  if (!attMatch) {
-    throw new Error("Missing BotGuard challenge on YouTube mobile fetch");
-  }
+  const challenge = await withTimeout(
+    getChallenge({
+      requestKey: REQUEST_KEY,
+      useYouTubeAPI: true,
+      fetchFunction: proxyFetch,
+    }),
+    10_000,
+    "BotGuard challenge fetch",
+  );
 
-  const parsed = parseLooseJSON(attMatch[1]) as {
-    R?: {
-      bgChallenge?: {
-        program?: string;
-        globalName?: string;
-        interpreterUrl?: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue?: string };
-        interpreterJavascript?: { privateDoNotAccessOrElseSafeScriptWrappedValue?: string };
-      };
-    };
-  };
-
-  const bgChallenge = parsed.R?.bgChallenge;
-  if (!bgChallenge?.program || !bgChallenge?.globalName) {
-    throw new Error("Invalid BotGuard challenge payload");
-  }
-
-  const urlWrapped =
-    bgChallenge.interpreterUrl?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
   let vmScript =
-    bgChallenge.interpreterJavascript?.privateDoNotAccessOrElseSafeScriptWrappedValue;
+    challenge.interpreterJavascript?.privateDoNotAccessOrElseSafeScriptWrappedValue;
+  const urlWrapped =
+    challenge.interpreterUrl?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
 
   if (!vmScript && urlWrapped) {
-    vmScript = await proxyFetchText(proxyBaseUrl, `https:${urlWrapped}`);
+    const fullUrl = urlWrapped.startsWith("http") ? urlWrapped : `https:${urlWrapped}`;
+    const resp = await withTimeout(proxyFetch(fullUrl), 10_000, "BotGuard VM fetch");
+    if (!resp.ok) throw new Error(`BotGuard VM HTTP ${resp.status}`);
+    vmScript = await resp.text();
   }
   if (!vmScript) {
     throw new Error("Missing BotGuard VM interpreter script");
@@ -130,77 +100,77 @@ async function initMobileMinter(proxyBaseUrl: string): Promise<MinterState> {
 
   new Function(vmScript)();
 
-  const vm = (window as unknown as Record<string, { a?: (...args: unknown[]) => void }>)[
-    bgChallenge.globalName
-  ];
-  if (!vm?.a) {
-    throw new Error("BotGuard VM failed to expose initializer");
-  }
-
-  type SnapFn = (cb: (resp: string) => void, args: unknown[]) => void;
-  const asyncSnapshotFn = await withTimeout(
-    new Promise<SnapFn>((resolve, reject) => {
-      try {
-        vm.a!(
-          bgChallenge.program,
-          (asyncSnap: SnapFn) => resolve(asyncSnap),
-          true,
-          undefined,
-          () => {},
-          [[], []],
-          undefined,
-          false,
-          [() => {}, () => {}, () => {}, () => {}, () => {}],
-        );
-      } catch (err) {
-        reject(new Error(`BotGuard vm.a failed: ${String(err)}`));
-      }
+  const bgClient = await withTimeout(
+    BotGuardClient.create({
+      globalObject: window,
+      globalName: challenge.globalName,
+      program: challenge.program,
     }),
     10_000,
-    "BotGuard VM init",
+    "BotGuard client init",
   );
 
-  const webPoSignalOutput: ((integrity: Uint8Array) => Promise<(id: Uint8Array) => Promise<Uint8Array>>)[] = [];
+  const webPoSignalOutput: Parameters<typeof WebPoMinter.create>[1] = [];
   const bgResponse = await withTimeout(
-    new Promise<string>((resolve) => {
-      asyncSnapshotFn((resp: string) => resolve(resp), [
-        undefined,
-        undefined,
-        webPoSignalOutput,
-        undefined,
-      ]);
-    }),
+    bgClient.snapshot({ webPoSignalOutput }),
     10_000,
     "BotGuard snapshot",
   );
 
-  const itText = await proxyFetchText(
-    proxyBaseUrl,
-    "https://www.youtube.com/api/jnn/v1/GenerateIT",
-    "POST",
-    {
-      "content-type": "application/json+protobuf",
-      "x-goog-api-key": GOOG_API_KEY,
-      "x-user-agent": "grpc-web-javascript/0.1",
-    },
-    JSON.stringify([REQUEST_KEY, bgResponse]),
+  const itResp = await withTimeout(
+    proxyFetch("https://www.youtube.com/api/jnn/v1/GenerateIT", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json+protobuf",
+        "x-goog-api-key": GOOG_API_KEY,
+        "x-user-agent": "grpc-web-javascript/0.1",
+      },
+      body: JSON.stringify([REQUEST_KEY, bgResponse]),
+    }),
+    10_000,
+    "WebPO GenerateIT",
   );
-  const itJson = JSON.parse(itText) as string[];
-  const getMinter = webPoSignalOutput[0];
-  if (!getMinter || !itJson?.[0]) {
-    throw new Error("Mobile WebPO integrity token rejected");
+  if (!itResp.ok) {
+    throw new Error(`GenerateIT HTTP ${itResp.status}`);
+  }
+  const itJson = (await itResp.json()) as string[];
+  if (!itJson?.[0]) {
+    throw new Error("WebPO integrity token rejected");
   }
 
-  const mintCallback = await withTimeout(
-    getMinter(base64ToU8(itJson[0])),
+  const minter = await withTimeout(
+    WebPoMinter.create(
+      {
+        integrityToken: itJson[0],
+        estimatedTtlSecs: 43200,
+        mintRefreshThreshold: 600,
+      },
+      webPoSignalOutput,
+    ),
     8_000,
     "WebPO minter setup",
   );
-  if (typeof mintCallback !== "function") {
-    throw new Error("Mobile WebPO minter callback invalid");
-  }
 
-  return { mintCallback, createdAt: Date.now() };
+  // Verify the minted bytes decode cleanly before caching.
+  const testBytes = await minter.mint("warm");
+  if (!testBytes || testBytes.length === 0) {
+    throw new Error("WebPO minter verification returned empty token");
+  }
+  // Keep base64ToU8 referenced cleanly for existing callers/bundlers.
+  void base64ToU8;
+
+  return { minter, createdAt: Date.now() };
+}
+
+export function warmMobilePoToken(proxyBaseUrl: string): Promise<void> {
+  if (!cachedMinterPromise) {
+    cachedMinterPromise = initMobileMinter(proxyBaseUrl).catch((err) => {
+      console.warn("[TunifyPo] warmMobilePoToken failed:", err);
+      cachedMinterPromise = null;
+      throw err;
+    });
+  }
+  return cachedMinterPromise.then(() => undefined);
 }
 
 export async function mintMobilePoToken(
@@ -208,7 +178,6 @@ export async function mintMobilePoToken(
   videoId: string,
 ): Promise<Uint8Array> {
   if (!cachedMinterPromise) {
-    console.info("[TunifyPo] initializing mobile BotGuard minter");
     cachedMinterPromise = initMobileMinter(proxyBaseUrl).catch((err) => {
       console.error("[TunifyPo] initMobileMinter failed:", err);
       cachedMinterPromise = null;
@@ -226,15 +195,9 @@ export async function mintMobilePoToken(
   }
 
   try {
-    const token = await withTimeout(
-      ctx.mintCallback(new TextEncoder().encode(videoId)),
-      8_000,
-      "WebPO token mint",
-    );
-    console.info("[TunifyPo] minted token bytes=", token?.length ?? 0);
-    return token;
+    return await withTimeout(ctx.minter.mint(videoId), 6_000, "WebPO token mint");
   } catch (err) {
-    console.error("[TunifyPo] mintCallback failed:", err);
+    console.error("[TunifyPo] mint failed:", err);
     cachedMinterPromise = null;
     throw err;
   }

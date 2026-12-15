@@ -19,7 +19,7 @@ use tunify_backend::{
 };
 use tunify_core::{
     AppSettings, LyricsResult, PlaybackDispatch, PlaybackState, Playlist, PlaylistDetail,
-    SearchSuggestions, Track, TransparencySnapshot,
+    SearchSuggestions, SpotifyImportResult, Track, TransparencySnapshot,
 };
 
 type SharedEngine = Arc<TunifyEngine>;
@@ -214,6 +214,22 @@ async fn mint_po_token(state: State<'_, SharedEngine>, video_id: String) -> Resu
 }
 
 #[tauri::command]
+async fn extract_watch_sabr(
+    state: State<'_, SharedEngine>,
+    video_id: String,
+) -> Result<String, String> {
+    state.extract_watch_sabr(video_id).await
+}
+
+#[tauri::command]
+async fn sabr_fetch(
+    state: State<'_, SharedEngine>,
+    payload_json: String,
+) -> Result<String, String> {
+    state.sabr_fetch(payload_json).await
+}
+
+#[tauri::command]
 async fn get_home_recommendations(state: State<'_, SharedEngine>) -> Result<Vec<Track>, String> {
     state.get_home_recommendations().await
 }
@@ -234,6 +250,17 @@ async fn import_youtube_playlist(
 ) -> Result<PlaylistDetail, String> {
     state
         .import_youtube_playlist(url_or_id, playlist_name)
+        .await
+}
+
+#[tauri::command]
+async fn import_spotify_playlist(
+    state: State<'_, SharedEngine>,
+    url_or_id: String,
+    playlist_name: Option<String>,
+) -> Result<SpotifyImportResult, String> {
+    state
+        .import_spotify_playlist(url_or_id, playlist_name)
         .await
 }
 
@@ -567,6 +594,8 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
             if window.label() == "main"
                 && matches!(
@@ -696,9 +725,12 @@ pub fn run() {
             get_search_suggestions,
             get_proxy_base_url,
             mint_po_token,
+            extract_watch_sabr,
+            sabr_fetch,
             get_home_recommendations,
             get_track_radio,
             import_youtube_playlist,
+            import_spotify_playlist,
             play_track,
             replace_queue_preserving_current,
             commit_ingested_track,

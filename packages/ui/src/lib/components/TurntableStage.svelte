@@ -29,6 +29,7 @@
     sourceTracks: Track[];
     likedIds: Set<string>;
     playlists: Playlist[];
+    selectedPlaylistId?: string;
     lyrics?: LyricsResult;
     lyricsOpen?: boolean;
     lyricsLoading?: boolean;
@@ -38,6 +39,8 @@
     sleepLabel?: string | null;
     sleepActive?: boolean;
     onSelectSource: (src: DeckSource) => void;
+    onSelectPlaylist?: (playlistId: string) => void;
+    onOpenLibrary?: () => void;
     onPlayFromList: (tracks: Track[], index: number) => void;
     onTogglePlayPause: () => void;
     onPrevious?: () => void;
@@ -71,6 +74,7 @@
     sourceTracks,
     likedIds,
     playlists,
+    selectedPlaylistId,
     lyrics,
     lyricsOpen = false,
     lyricsLoading = false,
@@ -80,6 +84,8 @@
     sleepLabel = null,
     sleepActive = false,
     onSelectSource,
+    onSelectPlaylist,
+    onOpenLibrary,
     onPlayFromList,
     onTogglePlayPause,
     onPrevious,
@@ -121,7 +127,13 @@
   let lastTapMs = 0;
   let singleTapTimer: ReturnType<typeof setTimeout> | null = null;
   let stageSwipeX = $state(0);
-  let stageTouchStart = { x: 0, y: 0, active: false };
+  let stageSwiping = $state(false);
+  let stageTouchStart = {
+    x: 0,
+    y: 0,
+    active: false,
+    lock: "pending" as "pending" | "horizontal" | "vertical",
+  };
 
   let vinylTooltipVisible = $derived(isScrubbing || hoverTipReady || isFocused);
 
@@ -166,6 +178,7 @@
   let dragCumAbsDeg = 0;
   let dragReleaseVel = 0;
   let dragLastMoveMs = 0;
+  let dragStartPoint = { x: 0, y: 0, isTouch: false };
   let suppressNextClick = false;
 
   function applyPlatterVisuals() {
@@ -312,38 +325,62 @@
 
   function handlePlatterPointerDown(e: PointerEvent) {
     if (e.button !== 0) return;
+    const isTouch = e.pointerType === "touch";
     isPointerDown = true;
     isScrubbing = false;
     suppressNextClick = false;
     dragCumAbsDeg = 0;
     dragReleaseVel = 0;
     dragLastMoveMs = performance.now();
+    dragStartPoint = { x: e.clientX, y: e.clientY, isTouch };
     scrubSecs = playback.position_secs;
 
     const { angleDeg, nx, ny } = pointerMetrics(e.clientX, e.clientY);
     dragLastAngleDeg = angleDeg;
-    targetTiltX = -ny * 4.2;
-    targetTiltY = nx * 4.2;
-    platterBtnEl?.setPointerCapture(e.pointerId);
+    targetTiltX = isTouch ? 0 : -ny * 4.2;
+    targetTiltY = isTouch ? 0 : nx * 4.2;
+    if (!isTouch) {
+      platterBtnEl?.setPointerCapture(e.pointerId);
+    }
     ensureAnimating();
   }
 
   function handlePlatterPointerMove(e: PointerEvent) {
     const { angleDeg, nx, ny } = pointerMetrics(e.clientX, e.clientY);
-    targetTiltX = -ny * 4.2;
-    targetTiltY = nx * 4.2;
-    targetSheenRot = 35 + angleDeg * 0.25;
+    if (!dragStartPoint.isTouch) {
+      targetTiltX = -ny * 4.2;
+      targetTiltY = nx * 4.2;
+      targetSheenRot = 35 + angleDeg * 0.25;
+    }
 
     if (!isPointerDown) return;
+
+    if (dragStartPoint.isTouch && !isScrubbing) {
+      const dx = Math.abs(e.clientX - dragStartPoint.x);
+      const dy = Math.abs(e.clientY - dragStartPoint.y);
+      if (dy > 6 && dy >= dx * 0.9) {
+        // Yield immediately to native vertical page scroll
+        isPointerDown = false;
+        return;
+      }
+    }
 
     const now = performance.now();
     const dAngle = wrapDeltaDeg(angleDeg - dragLastAngleDeg);
     dragLastAngleDeg = angleDeg;
     dragCumAbsDeg += Math.abs(dAngle);
 
-    if (!isScrubbing && canSeek && dragCumAbsDeg > 4.5) {
+    const scrubThreshold = dragStartPoint.isTouch ? 10 : 4.5;
+    if (!isScrubbing && canSeek && dragCumAbsDeg > scrubThreshold) {
       isScrubbing = true;
       suppressNextClick = true;
+      if (dragStartPoint.isTouch) {
+        try {
+          platterBtnEl?.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore if pointer already released/cancelled
+        }
+      }
     }
 
     if (isScrubbing && canSeek) {
@@ -418,8 +455,9 @@
       return;
     }
     const t = e.touches[0];
-    stageTouchStart = { x: t.clientX, y: t.clientY, active: true };
+    stageTouchStart = { x: t.clientX, y: t.clientY, active: true, lock: "pending" };
     stageSwipeX = 0;
+    stageSwiping = false;
   }
 
   function handleStageTouchMove(e: TouchEvent) {
@@ -427,19 +465,38 @@
     const t = e.touches[0];
     const dx = t.clientX - stageTouchStart.x;
     const dy = t.clientY - stageTouchStart.y;
-    if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+    if (stageTouchStart.lock === "pending") {
+      if (Math.hypot(dx, dy) < 10) return;
+      if (Math.abs(dy) >= Math.abs(dx) * 0.85) {
+        stageTouchStart.lock = "vertical";
+        stageTouchStart.active = false;
+        stageSwipeX = 0;
+        stageSwiping = false;
+        return;
+      }
+      stageTouchStart.lock = "horizontal";
+      stageSwiping = true;
+    }
+    if (stageTouchStart.lock === "horizontal") {
       stageSwipeX = Math.max(-32, Math.min(32, dx * 0.32));
     }
   }
 
   function handleStageTouchEnd(e: TouchEvent) {
-    if (!stageTouchStart.active) return;
+    if (!stageTouchStart.active) {
+      stageSwipeX = 0;
+      stageSwiping = false;
+      return;
+    }
+    const wasHorizontal = stageTouchStart.lock === "horizontal";
     stageTouchStart.active = false;
+    stageTouchStart.lock = "pending";
     const touch = e.changedTouches[0];
     const dx = touch ? touch.clientX - stageTouchStart.x : 0;
     const dy = touch ? touch.clientY - stageTouchStart.y : 0;
     stageSwipeX = 0;
-    if (Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+    stageSwiping = false;
+    if (wasHorizontal && Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.35) {
       if (dx < 0) onNext?.();
       else onPrevious?.();
     }
@@ -513,9 +570,12 @@
       activeQueueIndex={playback.queue_index}
       {likedIds}
       {playlists}
+      {selectedPlaylistId}
       loading={homeLoading}
       {libraryBusy}
       {onSelectSource}
+      {onSelectPlaylist}
+      {onOpenLibrary}
       onPlayTrack={onPlayFromList}
       {onEnqueue}
       {onRemoveQueueItem}
@@ -544,6 +604,7 @@
     <div
       class="stage-content"
       class:lyrics-mode={lyricsOpen && Boolean(track)}
+      class:swiping={stageSwiping}
       style={stageSwipeX !== 0 ? `transform: translateX(${stageSwipeX}px);` : undefined}
     >
       {#if lyricsOpen && track}
@@ -836,8 +897,17 @@
         {:else}
           <div class="editorial-head">
             <div class="title-block">
+              <span class="artist-eyebrow">DECK STANDBY</span>
               <h1>Select a track</h1>
             </div>
+          </div>
+          <div class="info-block standby">
+            <span class="info-label">Ready to spin</span>
+            <p class="info-copy">
+              {isTouchLayout()
+                ? "Choose a track from the deck below or tap Search to play from YouTube Music."
+                : "Choose a track from the deck on the left, or press / to search YouTube Music."}
+            </p>
           </div>
           <div class="stage-actions">
             {#if sourceTracks.length > 0}
@@ -1001,7 +1071,7 @@
     background: transparent;
     min-width: 0;
     min-height: 0;
-    padding-right: clamp(175px, 17vw, 235px);
+    padding-right: clamp(165px, 16vw, 215px);
   }
 
   .right-stage {
@@ -1011,13 +1081,18 @@
     color: var(--stage-text);
     min-width: 0;
     min-height: 0;
-    overflow: hidden;
+    overflow-x: hidden;
+    overflow-y: auto;
     margin-left: -100px;
     clip-path: polygon(100px 0, 100% 0, 100% 100%, 0 100%);
     display: flex;
     align-items: center;
-    padding: 28px 36px 28px clamp(315px, 26vw, 380px);
+    padding: calc(56px + var(--banner-offset, 0px)) 32px 28px clamp(275px, 24vw, 370px);
     transition: background-color 280ms ease, color 280ms ease;
+  }
+
+  .right-stage :global(:focus-visible) {
+    outline-color: var(--stage-accent, var(--accent));
   }
 
   .stage-watermark {
@@ -1046,15 +1121,19 @@
     transition: transform 140ms ease;
   }
 
+  .stage-content.swiping {
+    transition: none;
+  }
+
   .mobile-scrubber,
   .mobile-transport-bar {
     display: none;
   }
 
   .sleep-btn.sleep-lit {
-    border-color: var(--accent);
-    color: var(--accent);
-    background: var(--accent-soft);
+    border-color: var(--stage-accent);
+    color: var(--stage-accent);
+    background: var(--stage-accent-soft);
   }
 
   .sleep-chips {
@@ -1070,17 +1149,19 @@
     border-radius: 999px;
     border: 1px solid var(--stage-border);
     color: var(--stage-text);
-    background: rgba(0, 0, 0, 0.08);
+    background: var(--stage-control-bg);
     transition: background-color 120ms ease, border-color 120ms ease;
   }
 
   .sleep-chip:hover {
-    border-color: var(--accent);
+    border-color: var(--stage-accent);
+    background: var(--stage-control-hover);
   }
 
   .sleep-chip.off {
-    color: var(--accent);
-    border-color: rgba(235, 50, 35, 0.45);
+    color: var(--stage-accent);
+    border-color: var(--stage-accent-border);
+    background: var(--stage-accent-soft);
   }
 
   .heart-burst {
@@ -1088,7 +1169,7 @@
     left: 50%;
     top: 50%;
     transform: translate(-50%, -50%);
-    color: var(--accent);
+    color: var(--stage-accent);
     pointer-events: none;
     z-index: 10;
     filter: drop-shadow(0 6px 16px rgba(0, 0, 0, 0.55));
@@ -1190,7 +1271,6 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    mask-image: linear-gradient(180deg, transparent 0%, #000 4%, #000 92%, transparent 100%);
   }
 
   .text-link {
@@ -1281,11 +1361,11 @@
 
   .stage-heart:hover {
     transform: scale(1.12);
-    color: var(--accent);
+    color: var(--stage-accent);
   }
 
   .stage-heart.liked {
-    color: var(--accent);
+    color: var(--stage-accent);
   }
 
   .sub-meta {
@@ -1306,25 +1386,32 @@
     flex-direction: column;
     align-items: flex-start;
     text-align: left;
-    gap: 4px;
-    border-top: 1px solid var(--stage-border);
-    padding: 12px 0 0;
+    gap: 5px;
+    background: var(--stage-surface);
+    border: 1px solid var(--stage-border);
+    border-radius: 10px;
+    padding: 11px 14px;
     width: 100%;
+    transition: background-color 140ms ease, border-color 140ms ease;
   }
 
   .info-block.clickable {
     cursor: pointer;
-    transition: opacity 140ms ease;
+  }
+
+  .info-block.clickable:hover {
+    background: var(--stage-surface-hover);
+    border-color: var(--stage-accent-border);
   }
 
   .info-block.clickable:hover .info-label {
-    color: var(--accent);
+    color: var(--stage-accent);
   }
 
   .info-label {
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 700;
-    letter-spacing: 0.06em;
+    letter-spacing: 0.08em;
     text-transform: uppercase;
     color: var(--stage-muted);
   }
@@ -1334,12 +1421,14 @@
     font-size: 12.5px;
     line-height: 1.5;
     color: var(--stage-text);
-    opacity: 0.9;
-    min-height: 38px;
+  }
+
+  .info-block.standby .info-copy {
+    color: var(--stage-muted);
   }
 
   .next-line {
-    opacity: 0.62;
+    color: var(--stage-muted);
   }
 
   .stage-actions {
@@ -1382,7 +1471,7 @@
   }
 
   .pill-ghost:hover {
-    background: rgba(0, 0, 0, 0.08);
+    background: var(--stage-control-bg);
   }
 
   /* Center Vinyl Platter + Tonearm */
@@ -1706,6 +1795,12 @@
     box-shadow: 0 0 calc(6px + var(--level, 0) * 10px + var(--peak, 0) * 8px) var(--accent);
   }
 
+  @media (hover: none), (max-width: 900px) {
+    .vinyl-platter {
+      touch-action: pan-y;
+    }
+  }
+
   @media (max-width: 900px) {
     .hide-touch {
       display: none;
@@ -1717,13 +1812,16 @@
       overflow-y: auto;
       overflow-x: hidden;
       overscroll-behavior-y: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
     }
 
     .right-stage {
       order: 1;
       margin-left: 0;
       clip-path: none;
-      padding: calc(314px + env(safe-area-inset-top, 0px)) 18px 22px;
+      overflow: visible;
+      padding: calc(314px + env(safe-area-inset-top, 0px) + var(--banner-offset, 0px)) 18px 22px;
       align-items: flex-start;
       justify-content: center;
       flex-shrink: 0;
@@ -1733,14 +1831,18 @@
       content: "";
       position: absolute;
       inset: 0 0 auto 0;
-      height: calc(198px + env(safe-area-inset-top, 0px));
+      height: calc(198px + env(safe-area-inset-top, 0px) + var(--banner-offset, 0px));
       background: var(--deck-bg);
       clip-path: polygon(0 0, 100% 0, 100% 62%, 0 100%);
       z-index: 1;
       pointer-events: none;
     }
 
-    .stage-watermark {
+    .right-stage :global(:focus-visible) {
+    outline-color: var(--stage-accent, var(--accent));
+  }
+
+  .stage-watermark {
       font-size: 62px;
       bottom: 6px;
       right: 8px;
@@ -1764,7 +1866,7 @@
     .platter-anchor {
       display: block;
       left: 50%;
-      top: calc(184px + env(safe-area-inset-top, 0px));
+      top: calc(184px + env(safe-area-inset-top, 0px) + var(--banner-offset, 0px));
       transform: translate(-50%, -50%);
       width: 224px;
       height: 224px;
@@ -1820,8 +1922,12 @@
       background: var(--stage-border);
     }
 
+    .mobile-scrubber :global(.bar.hovered) {
+      background: var(--stage-wave-hover);
+    }
+
     .mobile-scrubber :global(.bar.played) {
-      background: var(--accent);
+      background: var(--stage-accent);
     }
 
     .mobile-transport-bar {
@@ -1840,7 +1946,7 @@
       place-items: center;
       color: var(--stage-text);
       border: 1px solid var(--stage-border);
-      background: rgba(0, 0, 0, 0.06);
+      background: var(--stage-control-bg);
       transition: transform 110ms ease, color 130ms ease, border-color 130ms ease;
     }
 
@@ -1849,9 +1955,9 @@
     }
 
     .mt-btn.active {
-      color: var(--accent);
-      border-color: var(--accent);
-      background: var(--accent-soft);
+      color: var(--stage-accent);
+      border-color: var(--stage-accent);
+      background: var(--stage-accent-soft);
     }
 
     .mt-play {
@@ -1924,8 +2030,10 @@
 
     .left-chassis {
       order: 2;
+      flex: 0 0 auto;
+      height: auto;
       padding-right: 0;
-      min-height: 380px;
+      min-height: 280px;
     }
   }
 </style>

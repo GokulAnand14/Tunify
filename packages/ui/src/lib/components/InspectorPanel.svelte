@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { ArrowLeft, RefreshCw, ShieldCheck, Trash2 } from "lucide-svelte";
+  import { ArrowLeft, Info, RefreshCw, ShieldCheck, Trash2 } from "lucide-svelte";
   import type { TransparencySnapshot } from "@tunify/shared-types";
   import { formatBytes, formatDuration } from "../format";
+  import { getTunifyTransport } from "../bridge";
   import { isMobileRuntime } from "../platform";
   import ConfirmDangerDialog from "./ConfirmDangerDialog.svelte";
 
@@ -15,6 +16,7 @@
 
   let { snapshot, cacheMaxMb = 1024, onRefresh, onClearCache, onBack }: Props = $props();
   const isMobile = isMobileRuntime();
+  const isWeb = getTunifyTransport().kind === "web";
 
   let confirmCacheClear = $state(false);
   let clearing = $state(false);
@@ -127,7 +129,7 @@
         <span class="node" class:lit={Boolean(snapshot.active_stream?.cached)}>LOCAL CACHE</span>
         <span class="arrow">→</span>
         <span class="node" class:lit={Boolean(snapshot.active_stream)}>
-          {isMobile ? "NATIVE AUDIO" : "RODIO ENGINE"}
+          {isWeb ? "WEB AUDIO" : isMobile ? "NATIVE AUDIO" : "RODIO ENGINE"}
         </span>
       </div>
 
@@ -168,7 +170,17 @@
           </div>
         {/if}
       {:else}
-        <p class="empty-note">Start playback on the Deck to inspect live signal routing.</p>
+        <div class="info-box">
+          <span class="info-box-icon" aria-hidden="true">
+            <Info size={15} />
+          </span>
+          <div class="info-box-body">
+            <span class="info-box-title">No active stream</span>
+            <p class="info-box-copy">
+              Start playback on the Deck to inspect live signal routing, proxy URL, and SponsorBlock segments.
+            </p>
+          </div>
+        </div>
       {/if}
     </div>
 
@@ -182,7 +194,14 @@
       </div>
 
       {#if snapshot.ai_logs.length === 0}
-        <p class="empty-note">Zero AI requests sent in this session.</p>
+        <div class="info-box">
+          <span class="info-box-icon" aria-hidden="true">
+            <Info size={15} />
+          </span>
+          <div class="info-box-body">
+            <p class="info-box-copy">Zero AI requests sent in this session.</p>
+          </div>
+        </div>
       {:else}
         <div class="log-table-wrap">
           <table class="log-table mono">
@@ -212,6 +231,18 @@
         </div>
       {/if}
     </div>
+  {:else}
+    <div class="info-box info">
+      <span class="info-box-icon" aria-hidden="true">
+        <Info size={15} />
+      </span>
+      <div class="info-box-body">
+        <span class="info-box-title">Loading signal telemetry...</span>
+        <p class="info-box-copy">
+          Fetching local cache metrics, proxy state, and session privacy logs. Click Refresh if this persists.
+        </p>
+      </div>
+    </div>
   {/if}
 </section>
 
@@ -238,7 +269,7 @@
     overflow: hidden;
     padding: 20px 22px;
     border-radius: 14px;
-    background: linear-gradient(135deg, #16181e 0%, #101114 100%);
+    background: linear-gradient(135deg, var(--deck-surface) 0%, var(--deck-bg) 100%);
     border: 1px solid var(--deck-border-strong);
   }
 
@@ -368,7 +399,7 @@
   }
 
   .metric-box {
-    background: #14161b;
+    background: var(--deck-surface);
     border: 1px solid var(--deck-border);
     border-radius: 12px;
     padding: 14px;
@@ -414,7 +445,7 @@
   }
 
   .studio-card {
-    background: #14161b;
+    background: var(--deck-surface);
     border: 1px solid var(--deck-border);
     border-radius: 12px;
     padding: 16px 18px;
@@ -531,12 +562,6 @@
     align-items: center;
     gap: 6px;
     font-size: 11px;
-    color: var(--deck-muted);
-  }
-
-  .empty-note {
-    margin: 0;
-    font-size: 12.5px;
     color: var(--deck-muted);
   }
 

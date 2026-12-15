@@ -1,7 +1,15 @@
 <script lang="ts">
-  import { ArrowUpRight, Download, Sparkles, X } from "lucide-svelte";
-  import type { UpdateInfo } from "@tunify/shared-types";
-  import { openExternalUrl } from "../api";
+  import {
+    AlertTriangle,
+    ArrowUpRight,
+    Download,
+    LoaderCircle,
+    RefreshCw,
+    Sparkles,
+    X,
+  } from "lucide-svelte";
+  import type { UpdateDownloadProgress, UpdateInfo } from "@tunify/shared-types";
+  import { openExternalUrl, tunifyApi } from "../api";
 
   interface Props {
     open: boolean;
@@ -12,16 +20,104 @@
 
   let { open, info, onClose, onSkip }: Props = $props();
 
+  let installing = $state(false);
+  let progress = $state<UpdateDownloadProgress | null>(null);
+  let installError = $state("");
+
+  $effect(() => {
+    if (!open || !info) {
+      installing = false;
+      progress = null;
+      installError = "";
+    }
+  });
+
+  function formatMb(bytes: number): string {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  let progressPct = $derived.by(() => {
+    if (!progress) return 0;
+    if (
+      progress.phase === "installing" ||
+      progress.phase === "restarting" ||
+      progress.phase === "prompted" ||
+      progress.phase === "permission_required"
+    ) {
+      return 100;
+    }
+    if (!progress.totalBytes || progress.totalBytes <= 0) return null;
+    return Math.min(100, Math.max(0, Math.round((progress.downloadedBytes / progress.totalBytes) * 100)));
+  });
+
+  let progressText = $derived.by(() => {
+    if (!progress) return "";
+    if (progress.message) return progress.message;
+    if (progress.phase === "restarting") return "Restarting Tunify...";
+    if (progress.phase === "installing") return "Installing update...";
+    if (progress.phase === "prompted") return "Installer opened — confirm Update on your device.";
+    if (progress.phase === "permission_required") {
+      return "Enable 'Allow from this source' in Android Settings — install starts when you return.";
+    }
+    if (progress.totalBytes && progress.totalBytes > 0) {
+      const pct = Math.min(100, Math.round((progress.downloadedBytes / progress.totalBytes) * 100));
+      return `Downloading update... ${pct}% (${formatMb(progress.downloadedBytes)} / ${formatMb(progress.totalBytes)})`;
+    }
+    if (progress.downloadedBytes > 0) {
+      return `Downloading update... ${formatMb(progress.downloadedBytes)}`;
+    }
+    return "Preparing download...";
+  });
+
   let actionLabel = $derived.by(() => {
     if (!info) return "View release";
+    if (info.can_auto_install) {
+      if (installing) {
+        return progress?.phase === "installing"
+          ? "Installing..."
+          : progress?.phase === "restarting"
+            ? "Restarting..."
+            : "Downloading...";
+      }
+      if (progress?.phase === "prompted") return "Open installer";
+      if (progress?.phase === "permission_required") return "Install update";
+      return installError ? "Retry update" : "Update now";
+    }
     if (info.asset_name) {
       return info.platform === "android" ? "Download APK" : "Download update";
     }
     return "View release";
   });
 
-  async function handleDownload() {
-    if (!info) return;
+  async function handlePrimaryAction() {
+    if (!info || installing) return;
+    if (!info.can_auto_install) {
+      await openExternalUrl(info.download_url);
+      onClose();
+      return;
+    }
+
+    installing = true;
+    installError = "";
+    progress = { phase: "downloading", downloadedBytes: 0 };
+    try {
+      await tunifyApi.installUpdate((next) => {
+        progress = next;
+        if (next.phase === "prompted" || next.phase === "permission_required") {
+          installing = false;
+        }
+      }, info);
+      if (info.platform === "android") {
+        installing = false;
+      }
+    } catch (err) {
+      installError = err instanceof Error ? err.message : String(err);
+      installing = false;
+    }
+  }
+
+  async function handleManualDownload() {
+    if (!info || installing) return;
     await openExternalUrl(info.download_url);
     onClose();
   }
@@ -40,10 +136,10 @@
     aria-labelledby="update-dialog-title"
     tabindex="-1"
     onclick={(e) => {
-      if (e.target === e.currentTarget) onClose();
+      if (e.target === e.currentTarget && !installing) onClose();
     }}
     onkeydown={(e) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !installing) {
         e.preventDefault();
         onClose();
       }
@@ -61,7 +157,13 @@
           <span class="update-eyebrow mono">NEW RELEASE AVAILABLE</span>
           <h3 id="update-dialog-title">{info.release_name}</h3>
         </div>
-        <button type="button" class="update-close" onclick={onClose} aria-label="Close">
+        <button
+          type="button"
+          class="update-close"
+          disabled={installing}
+          onclick={onClose}
+          aria-label="Close"
+        >
           <X size={15} />
         </button>
       </div>
@@ -72,6 +174,8 @@
         <strong class="next-ver">v{info.latest_version}</strong>
         {#if info.asset_name}
           <span class="asset-pill">{info.asset_name}</span>
+        {:else if info.can_auto_install}
+          <span class="asset-pill">Auto-update ready</span>
         {/if}
       </div>
 
@@ -83,10 +187,37 @@
         </p>
       {/if}
 
+      {#if progress}
+        <div class="progress-card" role="status" aria-live="polite">
+          <div class="progress-meta mono">
+            <span>{progressText}</span>
+          </div>
+          <div class="progress-track">
+            {#if progressPct === null}
+              <div class="progress-fill indeterminate"></div>
+            {:else}
+              <div class="progress-fill" style={`width: ${progressPct}%;`}></div>
+            {/if}
+          </div>
+        </div>
+      {/if}
+
+      {#if installError}
+        <div class="info-box err update-err" role="alert">
+          <span class="info-box-icon" aria-hidden="true">
+            <AlertTriangle size={14} />
+          </span>
+          <div class="info-box-body">
+            <p class="info-box-copy">{installError}</p>
+          </div>
+        </div>
+      {/if}
+
       <div class="update-actions">
         <button
           type="button"
           class="btn-muted"
+          disabled={installing}
           onclick={() => {
             onSkip(info.latest_version);
             onClose();
@@ -96,14 +227,43 @@
         </button>
         <div class="right-actions">
           {#if info.download_url !== info.release_url}
-            <button type="button" class="btn-secondary" onclick={() => void handleOpenReleasePage()}>
+            <button
+              type="button"
+              class="btn-secondary"
+              disabled={installing}
+              onclick={() => void handleOpenReleasePage()}
+            >
               <span>Release notes</span>
               <ArrowUpRight size={13} />
             </button>
           {/if}
-          <button type="button" class="btn-secondary" onclick={onClose}>Later</button>
-          <button type="button" class="btn-primary" onclick={() => void handleDownload()}>
-            <Download size={14} />
+          {#if installError && info.can_auto_install}
+            <button
+              type="button"
+              class="btn-secondary"
+              disabled={installing}
+              onclick={() => void handleManualDownload()}
+            >
+              <span>Manual download</span>
+              <ArrowUpRight size={13} />
+            </button>
+          {/if}
+          <button type="button" class="btn-secondary" disabled={installing} onclick={onClose}>
+            Later
+          </button>
+          <button
+            type="button"
+            class="btn-primary"
+            disabled={installing}
+            onclick={() => void handlePrimaryAction()}
+          >
+            {#if installing}
+              <LoaderCircle size={14} class="spin" />
+            {:else if installError}
+              <RefreshCw size={14} />
+            {:else}
+              <Download size={14} />
+            {/if}
             <span>{actionLabel}</span>
           </button>
         </div>
@@ -126,9 +286,11 @@
 
   .update-modal {
     position: relative;
-    overflow: hidden;
+    overflow-x: hidden;
+    overflow-y: auto;
     width: min(500px, 100%);
-    background: #111216;
+    max-height: 90dvh;
+    background: var(--deck-surface);
     border: 1px solid var(--deck-border-strong);
     border-radius: 14px;
     padding: 22px;
@@ -264,8 +426,8 @@
     max-height: 200px;
     overflow-y: auto;
     border-radius: 8px;
-    background: #0a0b0e;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--deck-bg);
+    border: 1px solid var(--deck-border);
     font-family: inherit;
     font-size: 12.5px;
     line-height: 1.5;
@@ -278,6 +440,73 @@
     margin: 0;
     font-size: 13px;
     color: var(--deck-muted);
+  }
+
+  .progress-card {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  .progress-meta {
+    font-size: 11.5px;
+    color: var(--deck-text);
+  }
+
+  .progress-track {
+    position: relative;
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+
+  .progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 150ms ease;
+  }
+
+  .progress-fill.indeterminate {
+    width: 38%;
+    animation: update-slide 1.15s ease-in-out infinite;
+  }
+
+  @keyframes update-slide {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(300%);
+    }
+  }
+
+  .update-err {
+    position: relative;
+    z-index: 2;
+  }
+
+  :global(.spin) {
+    animation: spin-rot 0.9s linear infinite;
+  }
+
+  @keyframes spin-rot {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  button:disabled {
+    opacity: 0.52;
+    cursor: not-allowed;
+    transform: none;
   }
 
   .update-actions {

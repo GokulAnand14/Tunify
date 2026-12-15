@@ -1,5 +1,24 @@
 apply plugin: 'com.android.application'
 
+import groovy.json.JsonSlurper
+
+def pkgFile = file('../../package.json')
+def pkgVersion = pkgFile.exists() ? new JsonSlurper().parseText(pkgFile.text).version?.toString() : '1.0.0-beta'
+def semverCore = (pkgVersion ?: '1.0.0-beta').split('-')[0].split('\\.')
+def verMajor = semverCore.length > 0 && semverCore[0].isInteger() ? semverCore[0].toInteger() : 1
+def verMinor = semverCore.length > 1 && semverCore[1].isInteger() ? semverCore[1].toInteger() : 0
+def verPatch = semverCore.length > 2 && semverCore[2].isInteger() ? semverCore[2].toInteger() : 0
+def computedVersionCode = Math.max(5, verMajor * 10000 + verMinor * 100 + verPatch)
+def envVersionCode = System.getenv('TUNIFY_ANDROID_VERSION_CODE')
+def resolvedVersionCode = (envVersionCode != null && envVersionCode.isInteger()) ? envVersionCode.toInteger() : computedVersionCode
+
+def releaseKeystorePath = System.getenv('TUNIFY_ANDROID_KEYSTORE_PATH') ?: 'release.keystore'
+def releaseKeystoreFile = file(releaseKeystorePath)
+def hasReleaseSigning = releaseKeystoreFile.exists() &&
+    System.getenv('TUNIFY_ANDROID_KEYSTORE_PASSWORD') &&
+    System.getenv('TUNIFY_ANDROID_KEY_ALIAS') &&
+    System.getenv('TUNIFY_ANDROID_KEY_PASSWORD')
+
 def androidxAppCompatVersion = rootProject.ext.androidxAppCompatVersion
 def androidxCoordinatorLayoutVersion = rootProject.ext.androidxCoordinatorLayoutVersion
 def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
@@ -14,15 +33,28 @@ android {
         applicationId "dev.tunify.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 5
-        versionName "0.1.4"
+        versionCode resolvedVersionCode
+        versionName pkgVersion
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile releaseKeystoreFile
+                storePassword System.getenv('TUNIFY_ANDROID_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('TUNIFY_ANDROID_KEY_ALIAS')
+                keyPassword System.getenv('TUNIFY_ANDROID_KEY_PASSWORD')
+            }
+        }
+    }
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }

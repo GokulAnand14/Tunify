@@ -436,6 +436,17 @@ async fn handle_rpc(
                     .await,
             )
         }
+        "import_spotify_playlist" => {
+            let args: ImportPlaylistArg = match parse_args(&body) {
+                Ok(a) => a,
+                Err(e) => return ok_json::<()>(Err(e)),
+            };
+            ok_json(
+                engine
+                    .import_spotify_playlist(args.url_or_id, args.playlist_name)
+                    .await,
+            )
+        }
         "play_track" => {
             let args: PlayTrackArg = match parse_args(&body) {
                 Ok(a) => a,

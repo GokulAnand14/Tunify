@@ -5,6 +5,7 @@
     ChevronDown,
     ChevronUp,
     Heart,
+    Info,
     MoreHorizontal,
     Trash2,
     X,
@@ -15,7 +16,7 @@
   import { isTouchLayout } from "../platform";
   import TrackArtwork from "./TrackArtwork.svelte";
 
-  export type DeckSource = "queue" | "charts" | "history" | "liked";
+  export type DeckSource = "queue" | "playlists" | "liked" | "history";
 
   interface Props {
     source: DeckSource;
@@ -24,9 +25,12 @@
     activeQueueIndex?: number;
     likedIds: Set<string>;
     playlists?: Playlist[];
+    selectedPlaylistId?: string;
     loading?: boolean;
     libraryBusy?: boolean;
     onSelectSource: (src: DeckSource) => void;
+    onSelectPlaylist?: (playlistId: string) => void;
+    onOpenLibrary?: () => void;
     onPlayTrack: (tracks: Track[], index: number) => void;
     onEnqueue?: (track: Track, playNext: boolean) => void;
     onRemoveQueueItem?: (index: number) => void;
@@ -51,9 +55,13 @@
     activeTrackId,
     activeQueueIndex,
     likedIds,
+    playlists = [],
+    selectedPlaylistId,
     loading = false,
     libraryBusy = false,
     onSelectSource,
+    onSelectPlaylist,
+    onOpenLibrary,
     onPlayTrack,
     onRemoveQueueItem,
     onMoveQueueItem,
@@ -124,9 +132,9 @@
 
   const WATERMARKS: Record<DeckSource, string> = {
     queue: "A SIDE",
-    charts: "CHARTS",
-    history: "RECENT",
+    playlists: "CRATES",
     liked: "FAVORITES",
+    history: "RECENT",
   };
 </script>
 
@@ -135,19 +143,46 @@
     <button class:selected={source === "queue"} onclick={() => onSelectSource("queue")}>
       {isTouchLayout() ? "Queue" : "A Side / Queue"}
     </button>
-    <button class:selected={source === "charts"} onclick={() => onSelectSource("charts")}>
-      Top Charts
-    </button>
-    <button class:selected={source === "history"} onclick={() => onSelectSource("history")}>
-      Recent
+    <button class:selected={source === "playlists"} onclick={() => onSelectSource("playlists")}>
+      Playlists
     </button>
     <button class:selected={source === "liked"} onclick={() => onSelectSource("liked")}>
       Liked
+    </button>
+    <button class:selected={source === "history"} onclick={() => onSelectSource("history")}>
+      Recent
     </button>
   </div>
 
   <div class="list-stage">
     <div class="watermark" aria-hidden="true">{WATERMARKS[source]}</div>
+
+    {#if source === "playlists"}
+      {#if playlists.length > 0}
+        <div class="deck-pl-strip" role="region" aria-label="Select playlist">
+          {#each playlists as pl (pl.id)}
+            <button
+              type="button"
+              class="q-pill deck-pl-pill"
+              class:active={pl.id === selectedPlaylistId}
+              onclick={() => onSelectPlaylist?.(pl.id)}
+            >
+              <span class="deck-pl-name">{pl.name}</span>
+              <span class="deck-pl-count mono">{pl.track_count}</span>
+            </button>
+          {/each}
+        </div>
+        <p class="deck-pl-hint">
+          Import public Spotify or YouTube playlists from the
+          {#if onOpenLibrary}
+            <button type="button" class="deck-pl-link" onclick={onOpenLibrary}>Library</button>
+          {:else}
+            Library
+          {/if}
+          tab.
+        </p>
+      {/if}
+    {/if}
 
     {#if source === "queue" && tracks.length > 0}
       <div class="queue-bar">
@@ -225,13 +260,38 @@
       </div>
     {:else if tracks.length === 0}
       <div class="empty-deck">
-        <span>
-          {source === "queue"
-            ? isTouchLayout()
-              ? "Pick a song from Top Charts or tap Search."
-              : "Pick a song from Charts or press / to search."
-            : "No tracks in this deck yet."}
-        </span>
+        <div class="info-box">
+          <span class="info-box-icon" aria-hidden="true">
+            <Info size={15} />
+          </span>
+          <div class="info-box-body">
+            <span class="info-box-title">
+              {source === "queue"
+                ? "Queue is empty"
+                : source === "playlists"
+                  ? playlists.length === 0
+                    ? "No playlists yet"
+                    : "Playlist is empty"
+                  : "No tracks yet"}
+            </span>
+            <p class="info-box-copy">
+              {source === "queue"
+                ? isTouchLayout()
+                  ? "Tap Search to find a song."
+                  : "Press / or click Search to play a track."
+                : source === "playlists"
+                  ? playlists.length === 0
+                    ? "Import a public Spotify or YouTube playlist from the Library tab."
+                    : "Add tracks from Search or right-click any song."
+                  : "Tracks you play or like will appear here."}
+            </p>
+            {#if source === "playlists" && playlists.length === 0 && onOpenLibrary}
+              <button type="button" class="empty-lib-btn" onclick={onOpenLibrary}>
+                Open Library
+              </button>
+            {/if}
+          </div>
+        </div>
       </div>
     {:else}
       <div class="rows-scroll">
@@ -272,8 +332,8 @@
                 trackId={track.id}
                 src={track.thumbnail_url}
                 alt={track.title}
-                size={34}
-                rounded="5px"
+                size={40}
+                rounded="6px"
               />
               <div class="meta">
                 <span class="title">{track.title}</span>
@@ -358,7 +418,7 @@
     min-height: 0;
     min-width: 0;
     overflow: hidden;
-    padding: 64px 24px 18px 24px;
+    padding: calc(60px + var(--banner-offset, 0px)) 14px 16px 24px;
     position: relative;
     z-index: 4;
   }
@@ -366,18 +426,19 @@
   .deck-tabs {
     display: flex;
     gap: 18px;
-    padding-bottom: 14px;
     border-bottom: 1px solid var(--deck-border);
     flex-wrap: wrap;
   }
 
   .deck-tabs button {
-    font-size: 12px;
-    font-weight: 500;
+    font-size: 13px;
+    font-weight: 600;
     color: var(--deck-muted);
-    padding: 4px 0;
+    padding: 4px 0 12px;
+    margin-bottom: -1px;
+    border-bottom: 2px solid transparent;
     position: relative;
-    transition: color 130ms ease;
+    transition: color 130ms ease, border-color 130ms ease;
   }
 
   .deck-tabs button:hover,
@@ -385,14 +446,8 @@
     color: var(--deck-text);
   }
 
-  .deck-tabs button.selected::after {
-    content: "";
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: -15px;
-    height: 2px;
-    background: var(--accent);
+  .deck-tabs button.selected {
+    border-bottom-color: var(--accent);
   }
 
   .list-stage {
@@ -449,8 +504,73 @@
   }
 
   .q-pill.danger:hover {
-    color: #fca5a5;
-    border-color: rgba(239, 68, 68, 0.5);
+    color: var(--danger-text);
+    border-color: var(--danger-border);
+  }
+
+  .deck-pl-strip {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    margin-bottom: 8px;
+    scrollbar-width: none;
+    flex-shrink: 0;
+  }
+
+  .deck-pl-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .deck-pl-pill {
+    flex-shrink: 0;
+    max-width: 180px;
+  }
+
+  .deck-pl-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .deck-pl-count {
+    font-size: 10px;
+    opacity: 0.72;
+  }
+
+  .deck-pl-hint {
+    position: relative;
+    z-index: 2;
+    margin: -2px 0 8px;
+    font-size: 11px;
+    color: var(--deck-muted);
+    opacity: 0.85;
+    flex-shrink: 0;
+  }
+
+  .deck-pl-link {
+    color: var(--deck-text);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    font-weight: 500;
+  }
+
+  .deck-pl-link:hover {
+    color: var(--accent);
+  }
+
+  .empty-lib-btn {
+    align-self: flex-start;
+    margin-top: 6px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 11.5px;
+    font-weight: 600;
   }
 
   .queue-save-form {
@@ -564,9 +684,8 @@
   .empty-deck {
     position: relative;
     z-index: 1;
-    padding: 36px 8px;
-    color: var(--deck-muted);
-    font-size: 13px;
+    padding: 20px 0;
+    max-width: 360px;
   }
 
   .rows-scroll {
@@ -584,9 +703,9 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 7px 14px 7px 10px;
-    border-radius: 6px;
+    gap: 10px;
+    padding: 9px 14px 9px 10px;
+    border-radius: 8px;
     transition: background-color 140ms ease, transform 140ms ease;
     position: relative;
   }
@@ -629,7 +748,7 @@
   }
 
   .title {
-    font-size: 13.5px;
+    font-size: 14px;
     font-weight: 500;
     color: var(--deck-text);
     white-space: nowrap;
@@ -638,7 +757,7 @@
   }
 
   .artist {
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--deck-muted);
     white-space: nowrap;
     overflow: hidden;
@@ -692,8 +811,32 @@
   }
 
   @media (hover: none), (max-width: 900px) {
+    .quick-actions {
+      opacity: 0.9;
+    }
+
+    .q-btn {
+      width: 34px;
+      height: 34px;
+    }
+  }
+
+  @media (max-width: 900px) {
     .deck-list-pane {
-      padding: 18px 16px 20px;
+      height: auto;
+      overflow: visible;
+      padding: 18px 16px 24px;
+    }
+
+    .list-stage {
+      flex: 0 0 auto;
+      overflow: visible;
+    }
+
+    .rows-scroll {
+      height: auto;
+      overflow: visible;
+      padding-right: 0;
     }
 
     .deck-tabs {
@@ -709,21 +852,12 @@
 
     .deck-tabs button {
       flex-shrink: 0;
-      padding: 6px 2px;
+      padding: 6px 2px 12px;
       font-size: 12.5px;
     }
 
     .deck-row {
       padding: 9px 12px 9px 10px;
-    }
-
-    .quick-actions {
-      opacity: 0.9;
-    }
-
-    .q-btn {
-      width: 34px;
-      height: 34px;
     }
   }
 </style>

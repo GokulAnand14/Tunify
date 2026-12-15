@@ -6,23 +6,59 @@
   --deck-border: rgba(242, 239, 233, 0.08);
   --deck-border-strong: rgba(242, 239, 233, 0.16);
   --deck-text: #f2efe9;
-  --deck-muted: #7f8590;
+  --deck-muted: #8b919d;
 
   --stage-bg: #e5dec9;
   --stage-bg-deep: #d6ceb6;
+  --stage-surface: rgba(20, 21, 24, 0.055);
+  --stage-surface-hover: rgba(20, 21, 24, 0.095);
   --stage-text: #141518;
-  --stage-muted: #5c584d;
-  --stage-border: rgba(20, 21, 24, 0.14);
+  --stage-muted: #555146;
+  --stage-border: rgba(20, 21, 24, 0.16);
   --stage-btn-bg: #ffffff;
   --stage-btn-text: #141518;
   --stage-watermark: rgba(20, 21, 24, 0.055);
+  --stage-accent: #eb3223;
+  --stage-accent-soft: rgba(235, 50, 35, 0.15);
+  --stage-accent-border: rgba(235, 50, 35, 0.45);
+  --stage-line-active-bg: transparent;
+  --stage-line-hover: rgba(20, 21, 24, 0.06);
+  --stage-control-bg: rgba(20, 21, 24, 0.08);
+  --stage-control-hover: rgba(20, 21, 24, 0.14);
+  --stage-input-bg: rgba(20, 21, 24, 0.07);
+  --stage-badge-ok-bg: rgba(21, 128, 61, 0.14);
+  --stage-badge-ok-text: #15803d;
+  --stage-info: #0369a1;
+  --stage-info-bg: rgba(3, 105, 161, 0.1);
+  --stage-info-border: rgba(3, 105, 161, 0.28);
+  --stage-warn: #92400e;
+  --stage-warn-bg: rgba(180, 83, 9, 0.11);
+  --stage-warn-border: rgba(180, 83, 9, 0.3);
+  --stage-danger: #991b1b;
+  --stage-danger-bg: rgba(185, 28, 28, 0.11);
+  --stage-danger-border: rgba(185, 28, 28, 0.32);
+  --stage-wave-hover: rgba(235, 50, 35, 0.45);
 
   --accent: #eb3223;
   --accent-hover: #ff4738;
   --accent-soft: rgba(235, 50, 35, 0.15);
+  --accent-border: rgba(235, 50, 35, 0.42);
   --signal-ok: #22c55e;
   --signal-ok-soft: rgba(34, 197, 94, 0.14);
+  --signal-ok-border: rgba(34, 197, 94, 0.34);
+  --signal-ok-text: #86efac;
+  --info: #38bdf8;
+  --info-soft: rgba(56, 189, 248, 0.12);
+  --info-border: rgba(56, 189, 248, 0.34);
+  --info-text: #bae6fd;
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.13);
+  --warn-border: rgba(245, 158, 11, 0.38);
+  --warn-text: #fde68a;
   --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.12);
+  --danger-border: rgba(239, 68, 68, 0.4);
+  --danger-text: #fecaca;
 
   /* Compatibility tokens used inside domain sub-panels */
   --bg-base: var(--deck-bg);
@@ -42,16 +78,38 @@
   --deck-border: rgba(242, 239, 233, 0.08);
   --deck-border-strong: rgba(242, 239, 233, 0.18);
   --deck-text: #f4f1ea;
-  --deck-muted: #848994;
+  --deck-muted: #8b919d;
 
   --stage-bg: #eb2d1e;
   --stage-bg-deep: #c92014;
+  --stage-surface: rgba(18, 19, 22, 0.24);
+  --stage-surface-hover: rgba(18, 19, 22, 0.36);
   --stage-text: #ffffff;
-  --stage-muted: rgba(255, 255, 255, 0.78);
-  --stage-border: rgba(255, 255, 255, 0.22);
+  --stage-muted: rgba(255, 255, 255, 0.92);
+  --stage-border: rgba(255, 255, 255, 0.28);
   --stage-btn-bg: #ffffff;
   --stage-btn-text: #141518;
   --stage-watermark: rgba(0, 0, 0, 0.09);
+  --stage-accent: #ffffff;
+  --stage-accent-soft: rgba(18, 19, 22, 0.28);
+  --stage-accent-border: rgba(255, 255, 255, 0.56);
+  --stage-line-active-bg: rgba(18, 19, 22, 0.28);
+  --stage-line-hover: rgba(18, 19, 22, 0.18);
+  --stage-control-bg: rgba(18, 19, 22, 0.28);
+  --stage-control-hover: rgba(18, 19, 22, 0.44);
+  --stage-input-bg: rgba(18, 19, 22, 0.28);
+  --stage-badge-ok-bg: rgba(18, 19, 22, 0.82);
+  --stage-badge-ok-text: #4ade80;
+  --stage-info: #bae6fd;
+  --stage-info-bg: rgba(18, 19, 22, 0.78);
+  --stage-info-border: rgba(186, 230, 253, 0.42);
+  --stage-warn: #fde68a;
+  --stage-warn-bg: rgba(18, 19, 22, 0.8);
+  --stage-warn-border: rgba(253, 230, 138, 0.44);
+  --stage-danger: #fecaca;
+  --stage-danger-bg: rgba(18, 19, 22, 0.84);
+  --stage-danger-border: rgba(254, 202, 202, 0.42);
+  --stage-wave-hover: rgba(255, 255, 255, 0.55);
 
   --accent: #eb2d1e;
   --accent-hover: #ff4435;
@@ -65,16 +123,38 @@
   --deck-border: rgba(242, 239, 233, 0.075);
   --deck-border-strong: rgba(242, 239, 233, 0.16);
   --deck-text: #f2efe9;
-  --deck-muted: #7c818c;
+  --deck-muted: #8b919d;
 
   --stage-bg: #16181e;
   --stage-bg-deep: #101216;
+  --stage-surface: rgba(255, 255, 255, 0.045);
+  --stage-surface-hover: rgba(255, 255, 255, 0.085);
   --stage-text: #f2efe9;
-  --stage-muted: #8d929d;
-  --stage-border: rgba(242, 239, 233, 0.1);
+  --stage-muted: #989ea9;
+  --stage-border: rgba(242, 239, 233, 0.12);
   --stage-btn-bg: #f2efe9;
   --stage-btn-text: #101114;
   --stage-watermark: rgba(242, 239, 233, 0.035);
+  --stage-accent: #eb3223;
+  --stage-accent-soft: rgba(235, 50, 35, 0.16);
+  --stage-accent-border: rgba(235, 50, 35, 0.45);
+  --stage-line-active-bg: transparent;
+  --stage-line-hover: rgba(255, 255, 255, 0.07);
+  --stage-control-bg: var(--deck-surface-hi);
+  --stage-control-hover: rgba(242, 239, 233, 0.12);
+  --stage-input-bg: rgba(255, 255, 255, 0.06);
+  --stage-badge-ok-bg: var(--signal-ok-soft);
+  --stage-badge-ok-text: var(--signal-ok);
+  --stage-info: var(--info-text);
+  --stage-info-bg: var(--info-soft);
+  --stage-info-border: var(--info-border);
+  --stage-warn: var(--warn-text);
+  --stage-warn-bg: var(--warn-soft);
+  --stage-warn-border: var(--warn-border);
+  --stage-danger: var(--danger-text);
+  --stage-danger-bg: var(--danger-soft);
+  --stage-danger-border: var(--danger-border);
+  --stage-wave-hover: rgba(235, 50, 35, 0.45);
 
   --accent: #eb3223;
   --accent-hover: #ff4738;
@@ -90,6 +170,7 @@
   --radius-lg: 14px;
   --player-h: 74px;
   --mobile-nav-h: 58px;
+  --banner-offset: 0px;
 }
 
 * {
@@ -262,10 +343,96 @@ input[type="range"].tunify-slider::-webkit-slider-thumb {
   color: var(--signal-ok);
 }
 
+.info-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--deck-border-strong);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--deck-text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.info-box.info {
+  background: var(--info-soft);
+  border-color: var(--info-border);
+  color: var(--info-text);
+}
+
+.info-box.ok {
+  background: var(--signal-ok-soft);
+  border-color: var(--signal-ok-border);
+  color: var(--signal-ok-text);
+}
+
+.info-box.warn {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.info-box.err {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+
+.info-box-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  display: grid;
+  place-items: center;
+}
+
+.info-box-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  word-break: break-word;
+}
+
+.info-box-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: inherit;
+}
+
+.info-box-copy {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: inherit;
+  opacity: 0.92;
+}
+
+.info-box-close {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  color: inherit;
+  opacity: 0.72;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.info-box-close:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.1);
+}
+
 input[type="text"],
 input[type="password"],
 input[type="number"],
 input[type="search"],
+input[type="url"],
+textarea,
 select {
   background: var(--deck-bg);
   border: 1px solid var(--deck-border);
@@ -275,6 +442,7 @@ select {
 }
 
 input:focus,
+textarea:focus,
 select:focus {
   outline: none;
   border-color: var(--accent);

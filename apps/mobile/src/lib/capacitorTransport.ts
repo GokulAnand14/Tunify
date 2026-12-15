@@ -1,7 +1,8 @@
 import { App as CapacitorApp } from "@capacitor/app";
-import { Capacitor, registerPlugin } from "@capacitor/core";
+import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import { Haptics, ImpactStyle } from "@capacitor/haptics";
 import { StatusBar, Style } from "@capacitor/status-bar";
+import type { UpdateDownloadProgress, UpdateInfo } from "@tunify/shared-types";
 import type { DeckTheme, HapticStyle, TunifyTransport } from "@tunify/ui/bridge";
 
 interface EngineConfig {
@@ -10,9 +11,18 @@ interface EngineConfig {
   token: string;
 }
 
+interface ApkUpdateResult {
+  status: "installer_launched" | "permission_required";
+}
+
 interface TunifyEnginePlugin {
   startEngine(): Promise<EngineConfig>;
   setSystemBars(options: { backgroundColor: string }): Promise<void>;
+  installApkUpdate(options: { url: string; fileName?: string }): Promise<ApkUpdateResult>;
+  addListener(
+    eventName: "apkUpdateProgress",
+    listenerFunc: (data: UpdateDownloadProgress) => void,
+  ): Promise<PluginListenerHandle>;
 }
 
 const TunifyEngine = registerPlugin<TunifyEnginePlugin>("TunifyEngine");
@@ -26,6 +36,7 @@ const THEME_BAR_COLORS: Record<DeckTheme, string> = {
 export function createCapacitorTransport(): TunifyTransport {
   const isNative = Capacitor.isNativePlatform();
   let enginePromise: Promise<EngineConfig> | null = null;
+  let activeUpdateListener: PluginListenerHandle | null = null;
   let ws: WebSocket | null = null;
   let wsConnecting = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -158,6 +169,64 @@ export function createCapacitorTransport(): TunifyTransport {
 
     async openExternalUrl(url: string): Promise<void> {
       window.open(url, "_blank", "noopener,noreferrer");
+    },
+
+    async installAppUpdate(
+      info: UpdateInfo,
+      onProgress?: (progress: UpdateDownloadProgress) => void,
+    ): Promise<void> {
+      if (!isNative) {
+        throw new Error("In-app APK updates require the native Android app.");
+      }
+      if (!info.download_url || !info.download_url.startsWith("https://")) {
+        throw new Error("Release does not have a valid HTTPS APK download URL.");
+      }
+
+      if (activeUpdateListener) {
+        await activeUpdateListener.remove().catch(() => {});
+        activeUpdateListener = null;
+      }
+
+      let lastDownloaded = 0;
+      let lastTotal: number | undefined;
+      let awaitingPermissionReturn = false;
+
+      const listener = await TunifyEngine.addListener("apkUpdateProgress", (ev) => {
+        lastDownloaded = ev.downloadedBytes ?? lastDownloaded;
+        lastTotal = ev.totalBytes ?? lastTotal;
+        onProgress?.(ev);
+        if (ev.phase === "prompted" && activeUpdateListener === listener) {
+          void listener.remove().catch(() => {});
+          activeUpdateListener = null;
+        }
+      });
+      activeUpdateListener = listener;
+
+      try {
+        const res = await TunifyEngine.installApkUpdate({
+          url: info.download_url,
+          fileName: info.asset_name,
+        });
+        if (res.status === "permission_required") {
+          awaitingPermissionReturn = true;
+          onProgress?.({
+            phase: "permission_required",
+            downloadedBytes: lastDownloaded,
+            totalBytes: lastTotal,
+          });
+          return;
+        }
+        onProgress?.({
+          phase: "prompted",
+          downloadedBytes: lastDownloaded,
+          totalBytes: lastTotal,
+        });
+      } finally {
+        if (!awaitingPermissionReturn && activeUpdateListener === listener) {
+          await listener.remove().catch(() => {});
+          activeUpdateListener = null;
+        }
+      }
     },
 
     async onThemeChange(theme: DeckTheme): Promise<void> {

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Clock, Disc3, Heart, MoreHorizontal, Play, Search, X } from "lucide-svelte";
+  import { Clock, Disc3, Heart, Info, MoreHorizontal, Play, Search, X } from "lucide-svelte";
   import type { Playlist, SearchSuggestions, Track } from "@tunify/shared-types";
   import { formatArtists, formatDuration } from "../format";
   import TrackArtwork from "./TrackArtwork.svelte";
@@ -404,16 +404,31 @@
             </section>
           {/if}
           <div class="crate-empty idle">
-            <p class="idle-lead">Start typing for instant YouTube Music pressings.</p>
-            <div class="idle-keys mono">
-              <span><strong>/</strong> Finder</span>
-              <span><strong>Space</strong> Drop / Lift Needle</span>
-              <span><strong>L</strong> Synced Lyrics</span>
+            <div class="info-box idle-box">
+              <span class="info-box-icon" aria-hidden="true">
+                <Info size={15} />
+              </span>
+              <div class="info-box-body">
+                <span class="info-box-title">Start typing for instant YouTube Music pressings</span>
+                <div class="idle-keys mono">
+                  <span><strong>/</strong> Finder</span>
+                  <span><strong>Space</strong> Drop / Lift Needle</span>
+                  <span><strong>L</strong> Synced Lyrics</span>
+                </div>
+              </div>
             </div>
           </div>
         {:else if !loading}
           <div class="crate-empty">
-            <span>Nothing matched "{query}" in the stacks.</span>
+            <div class="info-box idle-box">
+              <span class="info-box-icon" aria-hidden="true">
+                <Info size={15} />
+              </span>
+              <div class="info-box-body">
+                <span class="info-box-title">Nothing matched "{query}"</span>
+                <p class="info-box-copy">Try another artist, track title, or search phrase.</p>
+              </div>
+            </div>
           </div>
         {/if}
       </div>
@@ -839,29 +854,23 @@
   }
 
   .crate-empty {
-    padding: 44px 16px;
+    padding: 20px 8px;
     display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 10px;
-    text-align: center;
-    color: var(--deck-muted);
-    font-size: 13px;
+    justify-content: center;
   }
 
-  .idle-lead {
-    margin: 0;
-    color: var(--deck-text);
-    opacity: 0.85;
+  .idle-box {
+    max-width: 460px;
+    width: 100%;
   }
 
   .idle-keys {
     display: flex;
-    gap: 14px;
+    gap: 12px;
     flex-wrap: wrap;
-    justify-content: center;
     font-size: 11px;
-    opacity: 0.72;
+    color: var(--deck-muted);
+    margin-top: 2px;
   }
 
   .idle-keys strong {
@@ -980,7 +989,7 @@
     }
   }
 
-  @media (hover: none), (max-width: 680px) {
+  @media (hover: none), (max-width: 900px) {
     .crate-backdrop {
       padding: max(10px, env(safe-area-inset-top)) 10px max(10px, env(safe-area-inset-bottom));
       align-items: stretch;

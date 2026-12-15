@@ -80,6 +80,8 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/tunify
           tagName: ${{ needs.prepare-release.outputs.tag }}
@@ -135,11 +137,24 @@ jobs:
       - name: Build Rust Android libraries and Capacitor APK
         env:
           TUNIFY_RUST_PROFILE: release
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          TUNIFY_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          TUNIFY_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          TUNIFY_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           pnpm install --frozen-lockfile
           bash apps/mobile/scripts/build-rust-android.sh
           pnpm --filter @tunify/mobile cap:sync
-          cd apps/mobile/android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon --max-workers=2
+          cd apps/mobile/android && chmod +x gradlew
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > app/release.keystore
+            export TUNIFY_ANDROID_KEYSTORE_PATH="$(pwd)/app/release.keystore"
+            ./gradlew assembleRelease --no-daemon --max-workers=2
+            echo "apk_path=apps/mobile/android/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+          else
+            ./gradlew assembleDebug --no-daemon --max-workers=2
+            echo "apk_path=apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_ENV"
+          fi
 
       - name: Upload Android APK
         uses: softprops/action-gh-release@v2
@@ -147,4 +162,4 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
-          files: apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          files: ${{ env.apk_path }}
