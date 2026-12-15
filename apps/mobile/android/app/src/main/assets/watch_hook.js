@@ -4,10 +4,13 @@
 
   const REQ_ID = "__TUNIFY_REQ_ID__";
   const VIDEO_ID = "__TUNIFY_VIDEO_ID__";
+  const STARTED_AT = Date.now();
+  const MAX_WAIT_MS = 9500;
   const candidates = [];
   let firstPoSeenAt = 0;
   let done = false;
   let pollTimer = null;
+  let hardTimer = null;
 
   function dbg(msg) {
     try {
@@ -123,6 +126,10 @@
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    if (hardTimer) {
+      clearTimeout(hardTimer);
+      hardTimer = null;
+    }
     try {
       const v = document.querySelector("video");
       if (v) {
@@ -190,7 +197,7 @@
       }
     }
 
-    if (picked && (picked.spsStatus === 1 || (firstPoSeenAt && Date.now() - firstPoSeenAt > 4500))) {
+    if (picked && (picked.spsStatus === 1 || (firstPoSeenAt && Date.now() - firstPoSeenAt > 2500))) {
       dbg("resolve poLen=" + picked.poLen + " sps=" + picked.spsStatus);
       finish(
         true,
@@ -300,8 +307,18 @@
     return origSend.apply(this, arguments);
   };
 
+  hardTimer = setTimeout(function () {
+    if (done) return;
+    dbg("internal timeout after " + (Date.now() - STARTED_AT) + "ms candidates=" + candidates.length);
+    finish(false, "", "Watch SABR hook did not capture a PO token in time");
+  }, MAX_WAIT_MS);
+
   pollTimer = setInterval(function () {
     if (done) return;
+    if (Date.now() - STARTED_AT > MAX_WAIT_MS) {
+      finish(false, "", "Watch SABR hook timed out");
+      return;
+    }
     try {
       tryResolve();
       if (done) return;

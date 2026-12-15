@@ -196,6 +196,24 @@ public final class BotGuardWorker {
                         if (injected != null) {
                             return injected;
                         }
+                        if (reqId.equals(activeWatchReqId)) {
+                            activeWatchReqId = null;
+                            Log.w(TAG, "Watch HTML injection failed for reqId=" + reqId + ", failing fast");
+                            TunifyNative.nativeWatchSabr(
+                                reqId,
+                                false,
+                                "",
+                                "Watch page HTML unavailable for SABR injection"
+                            );
+                        }
+                        return new WebResourceResponse(
+                            "text/html",
+                            "UTF-8",
+                            new ByteArrayInputStream(
+                                "<!doctype html><html><body></body></html>"
+                                    .getBytes(StandardCharsets.UTF_8)
+                            )
+                        );
                     }
                 }
                 if (!request.isForMainFrame() && shouldBlockSubresource(url)) {
@@ -310,11 +328,11 @@ public final class BotGuardWorker {
         HttpURLConnection conn = null;
         try {
             String currentUrl = urlStr;
-            for (int hop = 0; hop < 3; hop++) {
+            for (int hop = 0; hop < 5; hop++) {
                 conn = (HttpURLConnection) new URL(currentUrl).openConnection();
                 conn.setInstanceFollowRedirects(false);
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(12000);
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(8000);
                 conn.setRequestProperty("User-Agent", watchUserAgent);
                 conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
                 conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9");

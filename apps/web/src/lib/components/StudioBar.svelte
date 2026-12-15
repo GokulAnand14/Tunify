@@ -350,28 +350,33 @@
     }
   }
 
-  @media (max-width: 480px) {
+  @media (max-width: 600px) {
     .studio-bar {
-      left: 10px;
-      right: 10px;
-      gap: 4px;
+      top: max(10px, env(safe-area-inset-top));
+      left: 12px;
+      right: 12px;
+      gap: 8px;
     }
 
-    .wordmark {
+    .studio-nav {
       display: none;
     }
 
     .brand-pill {
-      padding: 0 9px;
+      padding: 0 11px 0 8px;
+      gap: 6px;
+      flex-shrink: 0;
     }
 
-    .nav-marker {
-      width: 24px;
-      height: 26px;
+    .wordmark {
+      font-size: 12.5px;
+      letter-spacing: 0.06em;
     }
 
-    .nav-marker.active {
-      width: 28px;
+    .bar-right {
+      padding: 0 6px;
+      gap: 6px;
+      flex-shrink: 0;
     }
 
     .bar-divider,
@@ -379,19 +384,29 @@
       display: none;
     }
 
-    .bar-right {
-      padding: 0 6px;
-      gap: 5px;
-    }
-
     .try-web-pill {
-      padding: 0 7px;
-      font-size: 10px;
+      padding: 0 9px;
+      font-size: 10.5px;
     }
 
     .theme-swatch {
-      width: 18px;
-      height: 18px;
+      width: 20px;
+      height: 20px;
+    }
+
+    .swatch-dot {
+      width: 12px;
+      height: 12px;
+    }
+  }
+
+  @media (max-width: 350px) {
+    .wordmark {
+      display: none;
+    }
+
+    .brand-pill {
+      padding: 0 9px;
     }
   }
 </style>

@@ -5,24 +5,14 @@
   import VinylTurntable from "./lib/components/VinylTurntable.svelte";
   import StageSections from "./lib/components/StageSections.svelte";
   import { TRACK_SECTIONS, type DeckTheme } from "./lib/sections";
-  import { fetchLatestReleaseLinks, type ReleaseLinks } from "./lib/releases";
+  import { DEFAULT_RELEASE_LINKS, fetchLatestReleaseLinks, type ReleaseLinks } from "./lib/releases";
 
   let theme = $state<DeckTheme>("paper");
   let scrollProgress = $state(0);
   let activeIndex = $state(0);
   let isSpinning = $state(true);
 
-  let releases = $state<ReleaseLinks>({
-    version: "v0.1.0",
-    releaseUrl: "https://github.com/GokulAnand14/Tunify/releases/tag/v0.1.0",
-    windowsUrl:
-      "https://github.com/GokulAnand14/Tunify/releases/download/v0.1.0/Tunify_0.1.0_x64-setup.exe",
-    windowsAssetName: "Tunify_0.1.0_x64-setup.exe",
-    windowsLive: true,
-    androidUrl: "https://github.com/GokulAnand14/Tunify/releases/tag/v0.1.0",
-    androidAssetName: "app-debug.apk (upload pending)",
-    androidLive: false,
-  });
+  let releases = $state<ReleaseLinks>({ ...DEFAULT_RELEASE_LINKS });
 
   let snapTimer: ReturnType<typeof setTimeout> | null = null;
   let activeScrollAnim: ReturnType<typeof animate> | null = null;
@@ -257,6 +247,8 @@
     grid-template-columns: 47% 53%;
     min-height: 100vh;
     width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
     background: var(--stage-bg);
     color: var(--stage-text);
     transition: background-color 320ms ease, color 320ms ease;
@@ -270,6 +262,8 @@
   .deck-right {
     position: relative;
     min-width: 0;
+    max-width: 100%;
+    overflow-x: clip;
   }
 
   @media (max-width: 900px) {
@@ -282,9 +276,10 @@
       left: 0;
       right: 0;
       bottom: 0;
-      height: 196px;
+      height: 148px;
       z-index: 40;
       pointer-events: none;
+      overflow: hidden;
     }
 
     .deck-right {

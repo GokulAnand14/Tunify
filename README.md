@@ -96,7 +96,7 @@ Tunify checks `GokulAnand14/Tunify` GitHub Releases on launch and from **Setting
 
 To publish a new release across desktop, Android, and web:
 
-1. Bump the version in `Cargo.toml`, `package.json`, `apps/tunify/package.json`, `apps/tunify/src-tauri/tauri.conf.json`, `apps/mobile/package.json`, `apps/mobile/android/app/build.gradle` (fallback values if needed; `versionName` and `versionCode` are derived from `apps/mobile/package.json`), `apps/web/package.json`, and `packages/ui/src/lib/web/webTransport.ts` (`WEB_APP_VERSION`).
+1. Bump the version in `Cargo.toml`, `package.json`, `apps/tunify/package.json`, `apps/tunify/src-tauri/tauri.conf.json` (also update `bundle.windows.wix.version` to a numeric `major.minor.patch` value when using a pre-release suffix such as `-beta`), `apps/mobile/package.json`, `apps/mobile/android/app/build.gradle` (fallback values if needed; `versionName` and `versionCode` are derived from `apps/mobile/package.json`), `apps/web/package.json`, `apps/web/src/lib/releases.ts` (`DEFAULT_RELEASE_LINKS`), and `packages/ui/src/lib/web/webTransport.ts` (`WEB_APP_VERSION`).
 2. Commit the version bump, then tag and push:
 
 ```bash

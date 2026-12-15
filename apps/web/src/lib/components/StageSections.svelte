@@ -884,6 +884,8 @@
     justify-content: space-between;
     gap: 16px;
     padding: 20px;
+    min-width: 0;
+    max-width: 100%;
     border-radius: 14px;
     background: var(--stage-card);
     border: 1px solid var(--stage-border);
@@ -1080,6 +1082,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+    min-width: 0;
+    max-width: 100%;
     padding: 9px 11px 9px 15px;
     border-radius: 12px;
     background: #121316;
@@ -1091,11 +1095,18 @@
     display: flex;
     align-items: center;
     gap: 9px;
+    min-width: 0;
+    flex: 1;
     font-size: 12px;
+    overflow: hidden;
+    color: rgba(242, 239, 233, 0.9);
+  }
+
+  .clone-cmd span {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    color: rgba(242, 239, 233, 0.9);
   }
 
   .clone-actions {
@@ -1182,6 +1193,7 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+    min-width: 0;
   }
 
   .step-head {
@@ -1317,21 +1329,30 @@
 
   @media (max-width: 900px) {
     .stage-root {
-      padding: 0 20px 220px;
+      padding: 0 18px 204px;
+      width: 100%;
+      max-width: 100%;
+      overflow-x: clip;
     }
 
     .stage-watermark {
-      font-size: clamp(68px, 22vw, 118px);
-      bottom: 186px;
-      right: -8px;
+      font-size: clamp(64px, 20vw, 112px);
+      bottom: 138px;
+      right: -4px;
     }
 
     .track-section {
       height: auto;
-      min-height: calc(100svh - 140px);
-      padding: 78px 0 54px;
+      min-height: auto;
+      padding: 56px 0 46px;
       gap: 16px;
       max-width: 100%;
+      scroll-margin-top: 60px;
+    }
+
+    #intro.track-section {
+      min-height: calc(100svh - 148px);
+      padding: 78px 0 44px;
     }
 
     .slant-divider {
@@ -1339,7 +1360,7 @@
     }
 
     .hero-title {
-      font-size: clamp(58px, 16vw, 86px);
+      font-size: clamp(54px, 15vw, 84px);
     }
 
     .hero-tagline {
@@ -1379,7 +1400,7 @@
 
     .download-grid,
     .social-row {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
       gap: 12px;
     }
 
@@ -1406,7 +1427,7 @@
     }
 
     .pipeline-wrap {
-      grid-template-columns: 18px 1fr;
+      grid-template-columns: 18px minmax(0, 1fr);
       gap: 12px;
     }
 

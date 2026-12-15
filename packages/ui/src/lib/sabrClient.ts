@@ -402,7 +402,15 @@ async function tryRunWatchExtractedSabr(
     },
   });
 
-  return executeSabrDownload(proxyBaseUrl, videoId, quality, serverAbrStreamingUrl, sabr, controller);
+  return executeSabrDownload(
+    proxyBaseUrl,
+    videoId,
+    quality,
+    serverAbrStreamingUrl,
+    sabr,
+    controller,
+    false,
+  );
 }
 
 async function runSabrIngest(
@@ -412,9 +420,26 @@ async function runSabrIngest(
   controller: AbortController,
   isPrefetch = false,
 ): Promise<SabrIngestMetadata> {
-  const watchResult = await tryRunWatchExtractedSabr(proxyBaseUrl, videoId, quality, controller);
-  if (watchResult) {
-    return watchResult;
+  if (!isPrefetch) {
+    try {
+      const watchResult = await tryRunWatchExtractedSabr(
+        proxyBaseUrl,
+        videoId,
+        quality,
+        controller,
+      );
+      if (watchResult) {
+        return watchResult;
+      }
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        throw err;
+      }
+      console.warn(
+        "[TunifySABR] watch-extracted SABR failed, falling back to Innertube:",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
 
   let ctx = await withTimeout(warmSabrSession(proxyBaseUrl), 15_000, "YouTube session init");
@@ -472,123 +497,111 @@ async function runSabrIngest(
     return response;
   };
 
-  let playerResponse = (await withTimeout(callPlayer(), 12_000, "Player info request")) as {
-    playability_status?: { status?: string; reason?: string };
-    streaming_data?: {
-      server_abr_streaming_url?: string;
-      adaptive_formats?: unknown[];
-    };
-    player_config?: {
-      media_common_config?: {
-        media_ustreamer_request_config?: {
-          video_playback_ustreamer_config?: string;
+  try {
+    let playerResponse = (await withTimeout(callPlayer(), 12_000, "Player info request")) as {
+      playability_status?: { status?: string; reason?: string };
+      streaming_data?: {
+        server_abr_streaming_url?: string;
+        adaptive_formats?: unknown[];
+      };
+      player_config?: {
+        media_common_config?: {
+          media_ustreamer_request_config?: {
+            video_playback_ustreamer_config?: string;
+          };
         };
       };
+      heartbeat_params?: {
+        heartbeat_token?: string;
+        heartbeat_server_data?: string;
+        interval_milliseconds?: string;
+      };
     };
-    heartbeat_params?: {
-      heartbeat_token?: string;
-      heartbeat_server_data?: string;
-      interval_milliseconds?: string;
-    };
-  };
 
-  if (playerResponse.playability_status?.status !== "OK") {
-    const directFallback = await tryDirectClientRangeFallback(
-      innertube,
-      proxyFetch,
-      proxyBaseUrl,
-      videoId,
-      quality,
-      controller,
+    if (playerResponse.playability_status?.status !== "OK") {
+      throw new Error(
+        playerResponse.playability_status?.reason ??
+          `Track not playable (${playerResponse.playability_status?.status ?? "unknown"})`,
+      );
+    }
+
+    const rawAbrUrl = playerResponse.streaming_data?.server_abr_streaming_url;
+    const ustreamerConfig =
+      playerResponse.player_config?.media_common_config?.media_ustreamer_request_config
+        ?.video_playback_ustreamer_config;
+
+    if (!rawAbrUrl || !ustreamerConfig || !innertube.session.player) {
+      throw new Error("Missing SABR streaming configuration from YouTube");
+    }
+
+    const serverAbrStreamingUrl = await innertube.session.player.decipher(rawAbrUrl);
+    const formats = (playerResponse.streaming_data?.adaptive_formats ?? []).map((f) =>
+      buildSabrFormat(f as never),
     );
-    if (directFallback) {
-      return directFallback;
-    }
-    throw new Error(
-      playerResponse.playability_status?.reason ??
-        `Track not playable (${playerResponse.playability_status?.status ?? "unknown"})`,
+
+    const clientNameId = parseInt(
+      Constants.CLIENT_NAME_IDS[
+        innertube.session.context.client.clientName as keyof typeof Constants.CLIENT_NAME_IDS
+      ],
+      10,
     );
-  }
 
-  const rawAbrUrl = playerResponse.streaming_data?.server_abr_streaming_url;
-  const ustreamerConfig =
-    playerResponse.player_config?.media_common_config?.media_ustreamer_request_config
-      ?.video_playback_ustreamer_config;
-
-  if (!rawAbrUrl || !ustreamerConfig || !innertube.session.player) {
-    throw new Error("Missing SABR streaming configuration from YouTube");
-  }
-
-  const serverAbrStreamingUrl = await innertube.session.player.decipher(rawAbrUrl);
-  const formats = (playerResponse.streaming_data?.adaptive_formats ?? []).map((f) =>
-    buildSabrFormat(f as never),
-  );
-
-  const clientNameId = parseInt(
-    Constants.CLIENT_NAME_IDS[
-      innertube.session.context.client.clientName as keyof typeof Constants.CLIENT_NAME_IDS
-    ],
-    10,
-  );
-
-  const mintPo = async (): Promise<Uint8Array> => {
-    try {
-      return base64ToU8(await tunifyApi.mintPoToken(videoId));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes("not yet implemented on mobile")) {
-        return mintMobilePoToken(proxyBaseUrl, videoId);
-      }
-      console.error("[TunifySABR] mintPoToken failed:", err);
-      throw err;
-    }
-  };
-
-  let initialPoToken: string | undefined;
-  if (getTunifyTransport().kind === "web") {
-    try {
-      initialPoToken = u8ToBase64(await mintPo());
-    } catch {
-      // let SabrStream attempt fallback / error handling
-    }
-  }
-
-  const sabr = new SabrStream({
-    videoId,
-    formats,
-    serverAbrStreamingUrl,
-    videoPlaybackUstreamerConfig: ustreamerConfig,
-    fetchFunction: proxyFetch,
-    poToken: initialPoToken,
-    heartbeatParams: {
-      heartbeatToken: playerResponse.heartbeat_params?.heartbeat_token,
-      heartbeatServerData: playerResponse.heartbeat_params?.heartbeat_server_data,
-      intervalMilliseconds: playerResponse.heartbeat_params?.interval_milliseconds,
-    },
-    clientInfo: {
-      clientName: clientNameId,
-      clientVersion: innertube.session.context.client.clientVersion,
-    },
-    callbacks: {
-      onMintPoToken: mintPo,
-      onReloadPlayerResponse: async (reloadCtx) => {
-        const refreshed = (await callPlayer(reloadCtx)) as typeof playerResponse;
-        const nextUrl = refreshed.streaming_data?.server_abr_streaming_url;
-        const nextCfg =
-          refreshed.player_config?.media_common_config?.media_ustreamer_request_config
-            ?.video_playback_ustreamer_config;
-        if (!nextUrl || !nextCfg || !innertube.session.player) {
-          throw new Error("Failed to refresh SABR streaming URL");
+    const mintPo = async (): Promise<Uint8Array> => {
+      try {
+        return base64ToU8(await tunifyApi.mintPoToken(videoId));
+      } catch (err) {
+        if (controller.signal.aborted) throw err;
+        try {
+          return await mintMobilePoToken(proxyBaseUrl, videoId);
+        } catch (fallbackErr) {
+          console.error("[TunifySABR] mintPoToken and mobile fallback failed:", err, fallbackErr);
+          throw fallbackErr;
         }
-        return {
-          serverAbrStreamingUrl: await innertube.session.player.decipher(nextUrl),
-          videoPlaybackUstreamerConfig: nextCfg,
-        };
-      },
-    },
-  });
+      }
+    };
 
-  try {
+    let initialPoToken: string | undefined;
+    try {
+      initialPoToken = u8ToBase64(await withTimeout(mintPo(), 10_000, "Initial PO token"));
+    } catch {
+      // let SabrStream attempt onMintPoToken / fallback handling
+    }
+
+    const sabr = new SabrStream({
+      videoId,
+      formats,
+      serverAbrStreamingUrl,
+      videoPlaybackUstreamerConfig: ustreamerConfig,
+      fetchFunction: proxyFetch,
+      poToken: initialPoToken,
+      heartbeatParams: {
+        heartbeatToken: playerResponse.heartbeat_params?.heartbeat_token,
+        heartbeatServerData: playerResponse.heartbeat_params?.heartbeat_server_data,
+        intervalMilliseconds: playerResponse.heartbeat_params?.interval_milliseconds,
+      },
+      clientInfo: {
+        clientName: clientNameId,
+        clientVersion: innertube.session.context.client.clientVersion,
+      },
+      callbacks: {
+        onMintPoToken: mintPo,
+        onReloadPlayerResponse: async (reloadCtx) => {
+          const refreshed = (await callPlayer(reloadCtx)) as typeof playerResponse;
+          const nextUrl = refreshed.streaming_data?.server_abr_streaming_url;
+          const nextCfg =
+            refreshed.player_config?.media_common_config?.media_ustreamer_request_config
+              ?.video_playback_ustreamer_config;
+          if (!nextUrl || !nextCfg || !innertube.session.player) {
+            throw new Error("Failed to refresh SABR streaming URL");
+          }
+          return {
+            serverAbrStreamingUrl: await innertube.session.player.decipher(nextUrl),
+            videoPlaybackUstreamerConfig: nextCfg,
+          };
+        },
+      },
+    });
+
     return await executeSabrDownload(
       proxyBaseUrl,
       videoId,
@@ -599,7 +612,7 @@ async function runSabrIngest(
       isPrefetch,
     );
   } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
+    if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
       throw err;
     }
     const directFallback = await tryDirectClientRangeFallback(

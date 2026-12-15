@@ -45,10 +45,10 @@
       face: "#eb3223",
       ink: "#ffffff",
       accent: "#f2efe9",
-      rimText: "MASTER PRESSING · WINDOWS .EXE · ANDROID .APK · V0.1.0 ·",
+      rimText: "MASTER PRESSING · WINDOWS .EXE · ANDROID .APK · V1.0.0 BETA ·",
       side: "SIDE A · 02",
       title: "PRESSINGS",
-      sub: "TNF-010 // EXE + APK",
+      sub: "TNF-100 // EXE + APK + WEB",
       waxTint: "rgba(242, 239, 233, 0.13)",
     },
     {
@@ -1036,10 +1036,10 @@
     }
 
     .platter-frame {
-      width: clamp(300px, 78vw, 360px);
-      height: clamp(300px, 78vw, 360px);
+      width: clamp(240px, 66vw, 310px);
+      height: clamp(240px, 66vw, 310px);
       margin-left: 0;
-      margin-bottom: clamp(-186px, -44vw, -154px);
+      margin-bottom: clamp(-162px, -40vw, -132px);
       z-index: 5;
     }
 
@@ -1109,46 +1109,46 @@
     }
 
     .tonearm {
-      top: -12px;
+      top: -8px;
       right: 12px;
-      width: 68px;
-      height: 200px;
-      transform-origin: 40px 24px;
+      width: 58px;
+      height: 168px;
+      transform-origin: 34px 20px;
     }
 
     .arm-pivot-base {
-      top: 6px;
-      left: 20px;
-      width: 38px;
-      height: 38px;
+      top: 5px;
+      left: 17px;
+      width: 32px;
+      height: 32px;
     }
 
     .arm-pivot {
-      top: 13px;
-      left: 27px;
-      width: 24px;
-      height: 24px;
+      top: 11px;
+      left: 23px;
+      width: 20px;
+      height: 20px;
     }
 
     .arm-counterweight {
-      top: -6px;
-      left: 31px;
-      width: 16px;
-      height: 12px;
+      top: -5px;
+      left: 26px;
+      width: 14px;
+      height: 10px;
     }
 
     .arm-rod {
-      top: 28px;
-      left: 37px;
-      width: 5px;
-      height: 138px;
+      top: 24px;
+      left: 31px;
+      width: 4.5px;
+      height: 116px;
     }
 
     .arm-headshell {
-      top: 154px;
+      top: 130px;
       left: 2px;
-      width: 19px;
-      height: 30px;
+      width: 16px;
+      height: 26px;
     }
 
     .stylus-led {

@@ -324,7 +324,7 @@ impl AudioBackend for AndroidAudioBackend {
                 "videoId": video_id,
             })
             .to_string();
-            self.dispatch_bg_command(req_id, cmd_json, 25, "Watch SABR extraction")
+            self.dispatch_bg_command(req_id, cmd_json, 12, "Watch SABR extraction")
                 .await
         })
     }
