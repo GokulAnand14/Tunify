@@ -83,7 +83,7 @@ public final class BotGuardWorker {
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-        settings.setUserAgentString(watchUserAgent);
+        settings.setUserAgentString(DESKTOP_UA);
         wv.layout(0, 0, 1280, 720);
 
         wv.addJavascriptInterface(new JsBridge(this), "__tunifyBgBridge");
@@ -310,7 +310,7 @@ public final class BotGuardWorker {
                 + "fetch(p.url,{method:'POST',headers:hdrs,body:u8}).then(async function(res){"
                 + "const ab=await res.arrayBuffer();"
                 + "const bytes=new Uint8Array(ab);"
-                + "let bin='';const C=0x8000;"
+                + "let bin='';const C=0x2000;"
                 + "for(let i=0;i<bytes.length;i+=C)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+C));"
                 + "const out=JSON.stringify({status:res.status,statusText:res.statusText||'',contentType:res.headers.get('content-type')||'application/vnd.yt-ump',bodyB64:btoa(bin)});"
                 + "window.__tunifyBgBridge.onSabrFetch(reqId,true,out,'');"

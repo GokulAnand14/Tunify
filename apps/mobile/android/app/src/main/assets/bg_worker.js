@@ -130,50 +130,52 @@
 
   async function fetchChallenge() {
     try {
-      const createResp = await fetch("https://www.youtube.com/api/jnn/v1/Create", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json+protobuf",
-          "x-goog-api-key": GOOG_API_KEY,
-          "x-user-agent": "grpc-web-javascript/0.1",
-        },
-        body: JSON.stringify([REQUEST_KEY]),
-      });
-      if (createResp.ok) {
-        const raw = await createResp.json();
-        const ch = parseCreateChallenge(raw);
-        if (ch) return ch;
+      let html;
+      try {
+        const pageResp = await fetch("https://www.youtube.com/", {
+          headers: { accept: "*/*", "accept-language": "en-US,en;q=0.7" },
+        });
+        if (!pageResp.ok) throw new Error("HTTP " + pageResp.status);
+        html = await pageResp.text();
+      } catch (_e) {
+        html = await proxyGetText("https://www.youtube.com/");
       }
-    } catch (_e) {
-      // fall through to youtube.com HTML challenge
+
+      const ytCfg = html.match(/ytcfg\.set\(({.+?})\);/s)?.[1];
+      if (ytCfg) {
+        window.yt = { config_: JSON.parse(ytCfg) };
+      }
+
+      const attMatch = html.match(/window\.ytAtN\(\s*({[\s\S]*?})\s*\)/);
+      if (attMatch) {
+        const parsed = parseLooseJSON(attMatch[1]);
+        const bgChallenge = parsed && parsed.R && parsed.R.bgChallenge;
+        if (bgChallenge && bgChallenge.program && bgChallenge.globalName) {
+          return bgChallenge;
+        }
+      }
+    } catch (_eHtml) {
+      // fall through to WAA Create endpoint
     }
 
-    let html;
-    try {
-      const pageResp = await fetch("https://www.youtube.com/", {
-        headers: { accept: "*/*", "accept-language": "en-US,en;q=0.7" },
-      });
-      if (!pageResp.ok) throw new Error("HTTP " + pageResp.status);
-      html = await pageResp.text();
-    } catch (_e) {
-      html = await proxyGetText("https://www.youtube.com/");
+    const createResp = await fetch("https://www.youtube.com/api/jnn/v1/Create", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json+protobuf",
+        "x-goog-api-key": GOOG_API_KEY,
+        "x-user-agent": "grpc-web-javascript/0.1",
+      },
+      body: JSON.stringify([REQUEST_KEY]),
+    });
+    if (!createResp.ok) {
+      throw new Error("BotGuard Create HTTP " + createResp.status);
     }
-
-    const ytCfg = html.match(/ytcfg\.set\(({.+?})\);/s)?.[1];
-    if (ytCfg) {
-      window.yt = { config_: JSON.parse(ytCfg) };
+    const raw = await createResp.json();
+    const ch = parseCreateChallenge(raw);
+    if (!ch) {
+      throw new Error("Invalid BotGuard Create challenge payload");
     }
-
-    const attMatch = html.match(/window\.ytAtN\(\s*({[\s\S]*?})\s*\)/);
-    if (!attMatch) {
-      throw new Error("Missing BotGuard challenge on youtube.com");
-    }
-    const parsed = parseLooseJSON(attMatch[1]);
-    const bgChallenge = parsed && parsed.R && parsed.R.bgChallenge;
-    if (!bgChallenge || !bgChallenge.program || !bgChallenge.globalName) {
-      throw new Error("Invalid BotGuard challenge payload");
-    }
-    return bgChallenge;
+    return ch;
   }
 
   async function initMinter() {

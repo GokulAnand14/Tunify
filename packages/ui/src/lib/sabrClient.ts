@@ -235,7 +235,8 @@ async function initWarmedContext(proxyBaseUrl: string): Promise<WarmedContext> {
 }
 
 export function warmSabrSession(proxyBaseUrl: string): Promise<WarmedContext> {
-  if (getTunifyTransport().kind === "web") {
+  const kind = getTunifyTransport().kind;
+  if (kind === "web" || kind === "capacitor") {
     void warmMobilePoToken(proxyBaseUrl).catch(() => {});
   }
   if (!warmPromise) {
@@ -420,28 +421,6 @@ async function runSabrIngest(
   controller: AbortController,
   isPrefetch = false,
 ): Promise<SabrIngestMetadata> {
-  if (!isPrefetch) {
-    try {
-      const watchResult = await tryRunWatchExtractedSabr(
-        proxyBaseUrl,
-        videoId,
-        quality,
-        controller,
-      );
-      if (watchResult) {
-        return watchResult;
-      }
-    } catch (err) {
-      if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
-        throw err;
-      }
-      console.warn(
-        "[TunifySABR] watch-extracted SABR failed, falling back to Innertube:",
-        err instanceof Error ? err.message : String(err),
-      );
-    }
-  }
-
   let ctx = await withTimeout(warmSabrSession(proxyBaseUrl), 15_000, "YouTube session init");
   // Refresh Innertube player session if older than 45 minutes.
   if (Date.now() - ctx.createdAt > 45 * 60 * 1000) {
@@ -452,6 +431,17 @@ async function runSabrIngest(
 
   const { innertube, proxyFetch } = ctx;
 
+  const mintPoWithFallback = async (binding: string, preferMobileJs = false): Promise<Uint8Array> => {
+    if (!preferMobileJs) {
+      try {
+        return base64ToU8(await tunifyApi.mintPoToken(binding));
+      } catch (err) {
+        if (controller.signal.aborted) throw err;
+      }
+    }
+    return mintMobilePoToken(proxyBaseUrl, binding);
+  };
+
   const callPlayer = async (reloadPlaybackContext?: unknown) => {
     if (!reloadPlaybackContext) {
       const cached = playerResponseCache.get(videoId);
@@ -460,15 +450,17 @@ async function runSabrIngest(
       }
     }
     let serviceIntegrityDimensions: { poToken: string } | undefined;
-    if (getTunifyTransport().kind === "web") {
-      try {
-        const visitorData =
-          (innertube.session.context.client as { visitorData?: string }).visitorData || videoId;
-        const poBytes = await mintMobilePoToken(proxyBaseUrl, visitorData);
-        serviceIntegrityDimensions = { poToken: bgU8ToBase64(poBytes, true) };
-      } catch {
-        // proceed without session PO token if minter unavailable
-      }
+    try {
+      const visitorData =
+        (innertube.session.context.client as { visitorData?: string }).visitorData || videoId;
+      const poBytes = await withTimeout(
+        mintPoWithFallback(visitorData, getTunifyTransport().kind === "web"),
+        6_000,
+        "Session PO token",
+      );
+      serviceIntegrityDimensions = { poToken: bgU8ToBase64(poBytes, true) };
+    } catch {
+      // proceed without session PO token if minter unavailable
     }
     const watchEndpoint = new YTNodes.NavigationEndpoint({ watchEndpoint: { videoId } });
     const args: Record<string, unknown> = {
@@ -497,8 +489,9 @@ async function runSabrIngest(
     return response;
   };
 
+  let primaryError: unknown = null;
   try {
-    let playerResponse = (await withTimeout(callPlayer(), 12_000, "Player info request")) as {
+    const playerResponse = (await withTimeout(callPlayer(), 12_000, "Player info request")) as {
       playability_status?: { status?: string; reason?: string };
       streaming_data?: {
         server_abr_streaming_url?: string;
@@ -546,88 +539,138 @@ async function runSabrIngest(
       10,
     );
 
-    const mintPo = async (): Promise<Uint8Array> => {
-      try {
-        return base64ToU8(await tunifyApi.mintPoToken(videoId));
-      } catch (err) {
-        if (controller.signal.aborted) throw err;
-        try {
-          return await mintMobilePoToken(proxyBaseUrl, videoId);
-        } catch (fallbackErr) {
-          console.error("[TunifySABR] mintPoToken and mobile fallback failed:", err, fallbackErr);
-          throw fallbackErr;
+    const runInnertubeSabrPass = async (preferMobileJs: boolean): Promise<SabrIngestMetadata> => {
+      let usedNativeMinter = false;
+      const mintPo = async (): Promise<Uint8Array> => {
+        if (!preferMobileJs) {
+          try {
+            const bytes = base64ToU8(await tunifyApi.mintPoToken(videoId));
+            usedNativeMinter = true;
+            return bytes;
+          } catch (err) {
+            if (controller.signal.aborted) throw err;
+          }
         }
+        return mintMobilePoToken(proxyBaseUrl, videoId);
+      };
+
+      let initialPoToken: string | undefined;
+      try {
+        initialPoToken = u8ToBase64(await withTimeout(mintPo(), 10_000, "Initial PO token"));
+      } catch {
+        // let SabrStream attempt onMintPoToken / fallback handling
+      }
+
+      const sabr = new SabrStream({
+        videoId,
+        formats,
+        serverAbrStreamingUrl,
+        videoPlaybackUstreamerConfig: ustreamerConfig,
+        fetchFunction: proxyFetch,
+        poToken: initialPoToken,
+        heartbeatParams: {
+          heartbeatToken: playerResponse.heartbeat_params?.heartbeat_token,
+          heartbeatServerData: playerResponse.heartbeat_params?.heartbeat_server_data,
+          intervalMilliseconds: playerResponse.heartbeat_params?.interval_milliseconds,
+        },
+        clientInfo: {
+          clientName: clientNameId,
+          clientVersion: innertube.session.context.client.clientVersion,
+        },
+        callbacks: {
+          onMintPoToken: mintPo,
+          onReloadPlayerResponse: async (reloadCtx) => {
+            const refreshed = (await callPlayer(reloadCtx)) as typeof playerResponse;
+            const nextUrl = refreshed.streaming_data?.server_abr_streaming_url;
+            const nextCfg =
+              refreshed.player_config?.media_common_config?.media_ustreamer_request_config
+                ?.video_playback_ustreamer_config;
+            if (!nextUrl || !nextCfg || !innertube.session.player) {
+              throw new Error("Failed to refresh SABR streaming URL");
+            }
+            return {
+              serverAbrStreamingUrl: await innertube.session.player.decipher(nextUrl),
+              videoPlaybackUstreamerConfig: nextCfg,
+            };
+          },
+        },
+      });
+
+      try {
+        return await executeSabrDownload(
+          proxyBaseUrl,
+          videoId,
+          quality,
+          serverAbrStreamingUrl,
+          sabr,
+          controller,
+          isPrefetch,
+        );
+      } catch (passErr) {
+        if (
+          !preferMobileJs &&
+          usedNativeMinter &&
+          !controller.signal.aborted &&
+          !(passErr instanceof DOMException && passErr.name === "AbortError")
+        ) {
+          console.warn(
+            "[TunifySABR] native PO token SABR pass failed, retrying with bgutils-js minter:",
+            passErr instanceof Error ? passErr.message : String(passErr),
+          );
+          return runInnertubeSabrPass(true);
+        }
+        throw passErr;
       }
     };
 
-    let initialPoToken: string | undefined;
-    try {
-      initialPoToken = u8ToBase64(await withTimeout(mintPo(), 10_000, "Initial PO token"));
-    } catch {
-      // let SabrStream attempt onMintPoToken / fallback handling
-    }
-
-    const sabr = new SabrStream({
-      videoId,
-      formats,
-      serverAbrStreamingUrl,
-      videoPlaybackUstreamerConfig: ustreamerConfig,
-      fetchFunction: proxyFetch,
-      poToken: initialPoToken,
-      heartbeatParams: {
-        heartbeatToken: playerResponse.heartbeat_params?.heartbeat_token,
-        heartbeatServerData: playerResponse.heartbeat_params?.heartbeat_server_data,
-        intervalMilliseconds: playerResponse.heartbeat_params?.interval_milliseconds,
-      },
-      clientInfo: {
-        clientName: clientNameId,
-        clientVersion: innertube.session.context.client.clientVersion,
-      },
-      callbacks: {
-        onMintPoToken: mintPo,
-        onReloadPlayerResponse: async (reloadCtx) => {
-          const refreshed = (await callPlayer(reloadCtx)) as typeof playerResponse;
-          const nextUrl = refreshed.streaming_data?.server_abr_streaming_url;
-          const nextCfg =
-            refreshed.player_config?.media_common_config?.media_ustreamer_request_config
-              ?.video_playback_ustreamer_config;
-          if (!nextUrl || !nextCfg || !innertube.session.player) {
-            throw new Error("Failed to refresh SABR streaming URL");
-          }
-          return {
-            serverAbrStreamingUrl: await innertube.session.player.decipher(nextUrl),
-            videoPlaybackUstreamerConfig: nextCfg,
-          };
-        },
-      },
-    });
-
-    return await executeSabrDownload(
-      proxyBaseUrl,
-      videoId,
-      quality,
-      serverAbrStreamingUrl,
-      sabr,
-      controller,
-      isPrefetch,
-    );
+    return await runInnertubeSabrPass(getTunifyTransport().kind === "web");
   } catch (err) {
     if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
       throw err;
     }
-    const directFallback = await tryDirectClientRangeFallback(
-      innertube,
-      proxyFetch,
-      proxyBaseUrl,
-      videoId,
-      quality,
-      controller,
-    );
-    if (directFallback) {
-      return directFallback;
-    }
-    throw err;
+    primaryError = err;
   }
+
+  if (!isPrefetch) {
+    try {
+      const watchResult = await tryRunWatchExtractedSabr(
+        proxyBaseUrl,
+        videoId,
+        quality,
+        controller,
+      );
+      if (watchResult) {
+        return watchResult;
+      }
+    } catch (watchErr) {
+      if (
+        controller.signal.aborted ||
+        (watchErr instanceof DOMException && watchErr.name === "AbortError")
+      ) {
+        throw watchErr;
+      }
+      console.warn(
+        "[TunifySABR] watch-extracted SABR fallback failed:",
+        watchErr instanceof Error ? watchErr.message : String(watchErr),
+      );
+    }
+  }
+
+  const directFallback = await tryDirectClientRangeFallback(
+    innertube,
+    proxyFetch,
+    proxyBaseUrl,
+    videoId,
+    quality,
+    controller,
+  );
+  if (directFallback) {
+    return directFallback;
+  }
+
+  throw primaryError instanceof Error
+    ? primaryError
+    : new Error(String(primaryError ?? "Unable to stream audio track"));
 }
 
 async function ingestAudioPayload(
@@ -660,8 +703,12 @@ async function tryDirectClientRangeFallback(
   quality: AudioQuality,
   controller: AbortController,
 ): Promise<SabrIngestMetadata | null> {
-  const clients = ["IOS", "ANDROID", "TV_EMBEDDED"] as const;
-  for (const client of clients) {
+  const clients: Array<{ id: "ANDROID_VR" | "IOS" | "ANDROID"; ua: string }> = [
+    { id: "ANDROID_VR", ua: Constants.CLIENTS.ANDROID_VR.USER_AGENT },
+    { id: "IOS", ua: Constants.CLIENTS.IOS.USER_AGENT },
+    { id: "ANDROID", ua: Constants.CLIENTS.ANDROID.USER_AGENT },
+  ];
+  for (const { id: client, ua } of clients) {
     if (controller.signal.aborted) {
       throw new DOMException("Superseded by newer track", "AbortError");
     }
@@ -703,79 +750,93 @@ async function tryDirectClientRangeFallback(
       const mp4 = audioFormats.filter((f) => f.mime_type?.includes("audio/mp4"));
       const pool = mp4.length > 0 ? mp4 : audioFormats;
       const sorted = [...pool].sort((a, b) => (a.bitrate ?? 0) - (b.bitrate ?? 0));
-      let chosen = sorted[sorted.length - 1];
-      if (quality === "low") chosen = sorted[0];
+      let primary = sorted[sorted.length - 1];
+      if (quality === "low") primary = sorted[0];
       else if (quality === "medium") {
-        chosen = sorted.reduce((best, cur) =>
+        primary = sorted.reduce((best, cur) =>
           Math.abs((cur.bitrate ?? 0) - 128_000) < Math.abs((best.bitrate ?? 0) - 128_000)
             ? cur
             : best,
         );
       }
 
-      let directUrl = chosen.url ?? "";
-      if (!directUrl && typeof chosen.decipher === "function" && innertube.session.player) {
-        directUrl = await chosen.decipher(innertube.session.player);
-      }
-      if (!directUrl) continue;
-
-      const totalLen = Number(chosen.content_length ?? 0);
-      const chunkSize = 1_500_000;
-      const chunks: Uint8Array[] = [];
-      let fetchedBytes = 0;
-
-      if (totalLen > chunkSize) {
-        for (let start = 0; start < totalLen; start += chunkSize) {
-          if (controller.signal.aborted) {
-            throw new DOMException("Superseded by newer track", "AbortError");
-          }
-          const end = Math.min(totalLen - 1, start + chunkSize - 1);
-          const partResp = await proxyFetch(directUrl, {
-            headers: { range: `bytes=${start}-${end}` },
-            signal: controller.signal,
-          });
-          if (!partResp.ok) throw new Error(`Direct chunk HTTP ${partResp.status}`);
-          const buf = new Uint8Array(await partResp.arrayBuffer());
-          if (buf.byteLength === 0) break;
-          chunks.push(buf);
-          fetchedBytes += buf.byteLength;
+      const candidates = primary === sorted[0] ? [primary] : [primary, sorted[0]];
+      for (const chosen of candidates) {
+        let directUrl = chosen.url ?? "";
+        if (!directUrl && typeof chosen.decipher === "function" && innertube.session.player) {
+          directUrl = await chosen.decipher(innertube.session.player);
         }
-      } else {
-        const fullResp = await proxyFetch(directUrl, { signal: controller.signal });
-        if (!fullResp.ok) throw new Error(`Direct audio HTTP ${fullResp.status}`);
-        const buf = new Uint8Array(await fullResp.arrayBuffer());
-        chunks.push(buf);
-        fetchedBytes = buf.byteLength;
+        if (!directUrl) continue;
+
+        const totalLen = Number(chosen.content_length ?? 0);
+        const chunkSize = 524_288;
+        const chunks: Uint8Array[] = [];
+        let fetchedBytes = 0;
+
+        try {
+          if (totalLen > chunkSize) {
+            for (let start = 0; start < totalLen; start += chunkSize) {
+              if (controller.signal.aborted) {
+                throw new DOMException("Superseded by newer track", "AbortError");
+              }
+              const end = Math.min(totalLen - 1, start + chunkSize - 1);
+              const partResp = await proxyFetch(directUrl, {
+                headers: { range: `bytes=${start}-${end}`, "user-agent": ua },
+                signal: controller.signal,
+              });
+              if (!partResp.ok) throw new Error(`Direct chunk HTTP ${partResp.status}`);
+              const buf = new Uint8Array(await partResp.arrayBuffer());
+              if (buf.byteLength === 0) break;
+              chunks.push(buf);
+              fetchedBytes += buf.byteLength;
+            }
+          } else {
+            const fullResp = await proxyFetch(directUrl, {
+              headers: {
+                ...(totalLen > 0 ? { range: `bytes=0-${totalLen - 1}` } : { range: "bytes=0-1048575" }),
+                "user-agent": ua,
+              },
+              signal: controller.signal,
+            });
+            if (!fullResp.ok) throw new Error(`Direct audio HTTP ${fullResp.status}`);
+            const buf = new Uint8Array(await fullResp.arrayBuffer());
+            chunks.push(buf);
+            fetchedBytes = buf.byteLength;
+          }
+        } catch (dlErr) {
+          if (dlErr instanceof DOMException && dlErr.name === "AbortError") throw dlErr;
+          continue;
+        }
+
+        if (fetchedBytes === 0) continue;
+        const merged = new Uint8Array(fetchedBytes);
+        let off = 0;
+        for (const c of chunks) {
+          merged.set(c, off);
+          off += c.byteLength;
+        }
+
+        const mime = chosen.mime_type ?? "audio/mp4";
+        const isWebm = mime.includes("webm");
+        const ext = isWebm ? "webm" : "m4a";
+        const codec = isWebm ? "opus" : "aac";
+
+        await ingestAudioPayload(proxyBaseUrl, videoId, ext, merged, controller.signal);
+
+        let sourceHost = "googlevideo.com";
+        try {
+          sourceHost = new URL(directUrl).hostname;
+        } catch {
+          // ignore
+        }
+
+        return {
+          codec,
+          bitrate_kbps: Math.round((chosen.average_bitrate ?? chosen.bitrate ?? 128_000) / 1000),
+          source_host: sourceHost,
+          format: ext,
+        };
       }
-
-      if (fetchedBytes === 0) continue;
-      const merged = new Uint8Array(fetchedBytes);
-      let off = 0;
-      for (const c of chunks) {
-        merged.set(c, off);
-        off += c.byteLength;
-      }
-
-      const mime = chosen.mime_type ?? "audio/mp4";
-      const isWebm = mime.includes("webm");
-      const ext = isWebm ? "webm" : "m4a";
-      const codec = isWebm ? "opus" : "aac";
-
-      await ingestAudioPayload(proxyBaseUrl, videoId, ext, merged, controller.signal);
-
-      let sourceHost = "googlevideo.com";
-      try {
-        sourceHost = new URL(directUrl).hostname;
-      } catch {
-        // ignore
-      }
-
-      return {
-        codec,
-        bitrate_kbps: Math.round((chosen.average_bitrate ?? chosen.bitrate ?? 128_000) / 1000),
-        source_host: sourceHost,
-        format: ext,
-      };
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") throw err;
     }
@@ -792,13 +853,25 @@ async function executeSabrDownload(
   controller: AbortController,
   isPrefetch = false,
 ): Promise<SabrIngestMetadata> {
-  const sabrState: { lastError: Error | null } = { lastError: null };
+  const sabrState: { lastError: Error | null; rejectedSpsCount: number } = {
+    lastError: null,
+    rejectedSpsCount: 0,
+  };
   sabr.on("error", (err) => {
     console.error("[TunifySABR] stream error:", err);
     sabrState.lastError = err instanceof Error ? err : new Error(String(err));
   });
   sabr.on("streamProtectionStatusUpdate", (sps) => {
     console.info("[TunifySABR] sps update:", JSON.stringify(sps));
+    if (sps.status === 2 || sps.status === 3) {
+      sabrState.rejectedSpsCount += 1;
+      if (sabrState.rejectedSpsCount >= 5 && !sabrState.lastError) {
+        sabrState.lastError = new Error(`Stream protection rejected PO token (sps=${sps.status})`);
+        void sabr.abort();
+      }
+    } else if (sps.status === 1) {
+      sabrState.rejectedSpsCount = 0;
+    }
   });
 
   if (controller.signal.aborted) {
@@ -858,6 +931,7 @@ async function executeSabrDownload(
         sabrState.lastError ? `Audio stream error (${sabrState.lastError.message})` : "Audio stream download",
       );
       if (done) break;
+      sabrState.rejectedSpsCount = 0;
       const copy = new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
       chunks.push(copy);
       totalBytes += copy.byteLength;
@@ -873,7 +947,7 @@ async function executeSabrDownload(
     }
     if (
       sabrState.lastError &&
-      totalBytes === 0 &&
+      !controller.signal.aborted &&
       !(err instanceof DOMException && err.name === "AbortError")
     ) {
       throw sabrState.lastError;
