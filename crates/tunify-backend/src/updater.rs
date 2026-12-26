@@ -277,9 +277,7 @@ pub fn select_asset<'a>(
         "linux" => {
             let (wanted, forbidden): (&[&str], &[&str]) = match target_arch {
                 "aarch64" | "arm64" => (&["aarch64", "arm64"], &["x86_64", "amd64", "x64"]),
-                "x86_64" | "amd64" | "x64" => {
-                    (&["x86_64", "amd64", "x64"], &["aarch64", "arm64"])
-                }
+                "x86_64" | "amd64" | "x64" => (&["x86_64", "amd64", "x64"], &["aarch64", "arm64"]),
                 other => {
                     let exact = |ext: &str| {
                         pick(&|n| n.ends_with(ext) && n.contains(other))
@@ -332,14 +330,14 @@ pub fn pick_best_release(
         return None;
     }
 
-    pool.into_iter().max_by(|a, b| {
-        match (parse_semver(&a.tag_name), parse_semver(&b.tag_name)) {
+    pool.into_iter().max_by(
+        |a, b| match (parse_semver(&a.tag_name), parse_semver(&b.tag_name)) {
             (Some(va), Some(vb)) => va.cmp(&vb),
             (Some(_), None) => Ordering::Greater,
             (None, Some(_)) => Ordering::Less,
             (None, None) => a.published_at.cmp(&b.published_at),
-        }
-    })
+        },
+    )
 }
 
 pub fn build_update_info(
@@ -489,8 +487,7 @@ mod tests {
             pick_best_release(vec![stable.clone(), beta.clone()], UpdateChannel::Stable).unwrap();
         assert_eq!(picked_stable.tag_name, "v1.4.0");
 
-        let picked_beta =
-            pick_best_release(vec![stable, beta], UpdateChannel::Beta).unwrap();
+        let picked_beta = pick_best_release(vec![stable, beta], UpdateChannel::Beta).unwrap();
         assert_eq!(picked_beta.tag_name, "v1.5.0-beta");
     }
 
@@ -621,10 +618,12 @@ mod tests {
         );
         assert!(parse_sha256_digest(Some("sha512:abc")).is_none());
         assert!(parse_sha256_digest(Some("sha256:short")).is_none());
-        assert!(parse_sha256_digest(Some(
-            "sha256:zzzz456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        ))
-        .is_none());
+        assert!(
+            parse_sha256_digest(Some(
+                "sha256:zzzz456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            ))
+            .is_none()
+        );
         assert!(parse_sha256_digest(None).is_none());
 
         let release = GithubRelease {
@@ -638,12 +637,15 @@ mod tests {
             assets: vec![
                 ReleaseAsset {
                     name: "Tunify_2.0.0_x64-setup.exe".into(),
-                    browser_download_url: "https://github.com/attacker/Tunify/releases/download/v2.0.0/evil.exe".into(),
+                    browser_download_url:
+                        "https://github.com/attacker/Tunify/releases/download/v2.0.0/evil.exe"
+                            .into(),
                     digest: Some(upper.into()),
                 },
                 ReleaseAsset {
                     name: "Tunify_2.0.0_x64-setup.exe".into(),
-                    browser_download_url: "https://release-assets.githubusercontent.com/ok/setup.exe".into(),
+                    browser_download_url:
+                        "https://release-assets.githubusercontent.com/ok/setup.exe".into(),
                     digest: Some(upper.into()),
                 },
             ],

@@ -74,10 +74,8 @@ fn evict_oldest_half<V>(map: &mut HashMap<String, (Instant, V)>, max_len: usize)
         return;
     }
     let to_remove = (map.len() / 2).max(1);
-    let mut keys_by_age: Vec<(Instant, String)> = map
-        .iter()
-        .map(|(k, (at, _))| (*at, k.clone()))
-        .collect();
+    let mut keys_by_age: Vec<(Instant, String)> =
+        map.iter().map(|(k, (at, _))| (*at, k.clone())).collect();
     keys_by_age.sort_by_key(|(at, _)| *at);
     for (_, key) in keys_by_age.into_iter().take(to_remove) {
         map.remove(&key);
@@ -390,7 +388,9 @@ impl YouTubeClient {
 
             if let Ok(p) = self.rp.query().player(video_id).await {
                 if let Some(stream) = select_best_stream(&p.audio_streams, quality) {
-                    if Self::probe_stream_range_with_client(&self.http, &stream.url, "Tunify/1.5").await {
+                    if Self::probe_stream_range_with_client(&self.http, &stream.url, "Tunify/1.5")
+                        .await
+                    {
                         return Ok((p, None));
                     }
                 }

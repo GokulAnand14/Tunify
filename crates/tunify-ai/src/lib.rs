@@ -5,9 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tunify_core::{
-    AiLogEntry, AiPlaylistSuggestion, AppSettings, Track, validate_ai_endpoint,
-};
+use tunify_core::{AiLogEntry, AiPlaylistSuggestion, AppSettings, Track, validate_ai_endpoint};
 use uuid::Uuid;
 
 const MAX_LOG_ENTRIES: usize = 100;

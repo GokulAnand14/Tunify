@@ -27,12 +27,12 @@ use tunify_backend::{
     AiPlaylistResponse, AudioBackend, AudioLevelPayload, BackendSink, SabrRequiredPayload,
     TunifyEngine, UpdateInfo,
 };
+#[cfg(any(not(debug_assertions), test))]
+use tunify_core::UpdateChannel;
 use tunify_core::{
     AppSettings, EqSettings, LyricsResult, PlaybackDispatch, PlaybackState, Playlist,
     PlaylistDetail, SearchSuggestions, SpotifyImportResult, Track, TransparencySnapshot,
 };
-#[cfg(any(not(debug_assertions), test))]
-use tunify_core::UpdateChannel;
 
 const BG_WORKER_URL: &str = "https://www.youtube.com/robots.txt";
 const BG_READY_INITIAL_TIMEOUT: Duration = Duration::from_secs(7);
@@ -171,9 +171,13 @@ struct DesktopUpdateMetadata {
 #[serde(tag = "event", content = "data")]
 enum DesktopDownloadEvent {
     #[serde(rename_all = "camelCase")]
-    Started { content_length: Option<u64> },
+    Started {
+        content_length: Option<u64>,
+    },
     #[serde(rename_all = "camelCase")]
-    Progress { chunk_length: usize },
+    Progress {
+        chunk_length: usize,
+    },
     Finished,
 }
 
@@ -533,9 +537,7 @@ async fn import_spotify_csv(
     csv_content: String,
     playlist_name: Option<String>,
 ) -> Result<SpotifyImportResult, String> {
-    state
-        .import_spotify_csv(csv_content, playlist_name)
-        .await
+    state.import_spotify_csv(csv_content, playlist_name).await
 }
 
 #[tauri::command]
@@ -960,7 +962,9 @@ async fn desktop_install_update(
                         })?;
                 let channel = engine.get_settings().await?.update_channel;
                 if !is_applicable_desktop_update(&fresh.current_version, &fresh.version, channel) {
-                    return Err("Update is not applicable for the current version or channel.".to_string());
+                    return Err(
+                        "Update is not applicable for the current version or channel.".to_string(),
+                    );
                 }
                 fresh
             }
@@ -1230,14 +1234,18 @@ mod tests {
 
     #[test]
     fn manifest_url_allows_only_exact_trusted_https_origins() {
-        assert!(is_allowed_manifest_url(
-            "https://github.com/GokulAnand14/Tunify/releases/latest/download/latest.json"
-        )
-        .is_ok());
-        assert!(is_allowed_manifest_url(
-            "https://github.com/gokulanand14/tunify/releases/download/v1.5.0/latest.json"
-        )
-        .is_ok());
+        assert!(
+            is_allowed_manifest_url(
+                "https://github.com/GokulAnand14/Tunify/releases/latest/download/latest.json"
+            )
+            .is_ok()
+        );
+        assert!(
+            is_allowed_manifest_url(
+                "https://github.com/gokulanand14/tunify/releases/download/v1.5.0/latest.json"
+            )
+            .is_ok()
+        );
         assert!(is_allowed_manifest_url(
             "https://release-assets.githubusercontent.com/github-production-release-asset/123/latest.json"
         )
@@ -1248,51 +1256,89 @@ mod tests {
         .is_ok());
 
         // Untrusted repo, path traversal, and subdomain wildcards
-        assert!(is_allowed_manifest_url(
-            "https://github.com/attacker/tunify/releases/latest/download/latest.json"
-        )
-        .is_err());
-        assert!(is_allowed_manifest_url(
-            "https://github.com/GokulAnand14/Tunify/../attacker/repo/releases/latest.json"
-        )
-        .is_err());
-        assert!(is_allowed_manifest_url(
-            "https://evil.github.com/GokulAnand14/Tunify/releases/latest.json"
-        )
-        .is_err());
+        assert!(
+            is_allowed_manifest_url(
+                "https://github.com/attacker/tunify/releases/latest/download/latest.json"
+            )
+            .is_err()
+        );
+        assert!(
+            is_allowed_manifest_url(
+                "https://github.com/GokulAnand14/Tunify/../attacker/repo/releases/latest.json"
+            )
+            .is_err()
+        );
+        assert!(
+            is_allowed_manifest_url(
+                "https://evil.github.com/GokulAnand14/Tunify/releases/latest.json"
+            )
+            .is_err()
+        );
         assert!(is_allowed_manifest_url("https://evil.githubusercontent.com/latest.json").is_err());
 
         // Non-HTTPS, userinfo, and custom ports
-        assert!(is_allowed_manifest_url(
-            "http://github.com/GokulAnand14/Tunify/releases/latest/download/latest.json"
-        )
-        .is_err());
-        assert!(is_allowed_manifest_url(
-            "https://user:pass@github.com/GokulAnand14/Tunify/releases/latest.json"
-        )
-        .is_err());
-        assert!(is_allowed_manifest_url(
-            "https://user@release-assets.githubusercontent.com/latest.json"
-        )
-        .is_err());
-        assert!(is_allowed_manifest_url(
-            "https://github.com:8443/GokulAnand14/Tunify/releases/latest.json"
-        )
-        .is_err());
-        assert!(is_allowed_manifest_url(
-            "https://objects.githubusercontent.com:444/latest.json"
-        )
-        .is_err());
+        assert!(
+            is_allowed_manifest_url(
+                "http://github.com/GokulAnand14/Tunify/releases/latest/download/latest.json"
+            )
+            .is_err()
+        );
+        assert!(
+            is_allowed_manifest_url(
+                "https://user:pass@github.com/GokulAnand14/Tunify/releases/latest.json"
+            )
+            .is_err()
+        );
+        assert!(
+            is_allowed_manifest_url(
+                "https://user@release-assets.githubusercontent.com/latest.json"
+            )
+            .is_err()
+        );
+        assert!(
+            is_allowed_manifest_url(
+                "https://github.com:8443/GokulAnand14/Tunify/releases/latest.json"
+            )
+            .is_err()
+        );
+        assert!(
+            is_allowed_manifest_url("https://objects.githubusercontent.com:444/latest.json")
+                .is_err()
+        );
     }
 
     #[test]
     fn desktop_update_applicability_checks_downgrade_and_channel() {
-        assert!(is_applicable_desktop_update("1.5.0", "1.5.1", UpdateChannel::Stable));
-        assert!(!is_applicable_desktop_update("1.5.0", "1.5.0", UpdateChannel::Stable));
-        assert!(!is_applicable_desktop_update("1.5.0", "1.4.9", UpdateChannel::Beta));
-        assert!(!is_applicable_desktop_update("1.5.0", "1.6.0-beta.1", UpdateChannel::Stable));
-        assert!(is_applicable_desktop_update("1.5.0", "1.6.0-beta.1", UpdateChannel::Beta));
-        assert!(is_applicable_desktop_update("1.5.0", "1.6.0+build-1", UpdateChannel::Stable));
+        assert!(is_applicable_desktop_update(
+            "1.5.0",
+            "1.5.1",
+            UpdateChannel::Stable
+        ));
+        assert!(!is_applicable_desktop_update(
+            "1.5.0",
+            "1.5.0",
+            UpdateChannel::Stable
+        ));
+        assert!(!is_applicable_desktop_update(
+            "1.5.0",
+            "1.4.9",
+            UpdateChannel::Beta
+        ));
+        assert!(!is_applicable_desktop_update(
+            "1.5.0",
+            "1.6.0-beta.1",
+            UpdateChannel::Stable
+        ));
+        assert!(is_applicable_desktop_update(
+            "1.5.0",
+            "1.6.0-beta.1",
+            UpdateChannel::Beta
+        ));
+        assert!(is_applicable_desktop_update(
+            "1.5.0",
+            "1.6.0+build-1",
+            UpdateChannel::Stable
+        ));
     }
 
     #[test]

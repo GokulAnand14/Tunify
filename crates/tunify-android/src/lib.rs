@@ -1435,9 +1435,7 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativePlayMediaItem<'loc
                             }
                             lock_unpoisoned(&engine.playback).shuffle = q.shuffle();
                         }
-                        return engine
-                            .play_track(first, Some(liked), Some(start_idx))
-                            .await;
+                        return engine.play_track(first, Some(liked), Some(start_idx)).await;
                     }
 
                     if let Some(pid) = mid.strip_prefix("action:shuffle_playlist:") {

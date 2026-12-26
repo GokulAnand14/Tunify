@@ -140,7 +140,10 @@ impl Database {
             conn.execute("ALTER TABLE playlists ADD COLUMN source_id TEXT", [])?;
         }
         if !existing.contains("last_synced_at") {
-            conn.execute("ALTER TABLE playlists ADD COLUMN last_synced_at INTEGER", [])?;
+            conn.execute(
+                "ALTER TABLE playlists ADD COLUMN last_synced_at INTEGER",
+                [],
+            )?;
         }
         Ok(())
     }
@@ -1193,14 +1196,22 @@ mod tests {
         let t2 = sample_track("s2");
         let t3 = sample_track("s3");
         let pl = db.create_playlist("Linked", Some("Spotify")).unwrap();
-        db.set_playlist_source(&pl.id, "spotify_playlist", "37i9dQZF1DXcBWIGoYBM5M", Some(1700))
-            .unwrap();
+        db.set_playlist_source(
+            &pl.id,
+            "spotify_playlist",
+            "37i9dQZF1DXcBWIGoYBM5M",
+            Some(1700),
+        )
+        .unwrap();
         db.replace_playlist_tracks(&pl.id, &[t1.clone(), t2.clone(), t1.clone()], Some(1800))
             .unwrap();
 
         let detail = db.get_playlist_detail(&pl.id).unwrap();
         assert_eq!(detail.tracks.len(), 2);
-        assert_eq!(detail.playlist.source_kind.as_deref(), Some("spotify_playlist"));
+        assert_eq!(
+            detail.playlist.source_kind.as_deref(),
+            Some("spotify_playlist")
+        );
         assert_eq!(
             detail.playlist.source_id.as_deref(),
             Some("37i9dQZF1DXcBWIGoYBM5M")
@@ -1217,7 +1228,10 @@ mod tests {
         let db2 = Database::open_in_memory().unwrap();
         db2.import_library(&export).unwrap();
         let imported_pls = db2.list_playlists().unwrap();
-        assert_eq!(imported_pls[0].source_kind.as_deref(), Some("spotify_playlist"));
+        assert_eq!(
+            imported_pls[0].source_kind.as_deref(),
+            Some("spotify_playlist")
+        );
         assert_eq!(
             imported_pls[0].source_id.as_deref(),
             Some("37i9dQZF1DXcBWIGoYBM5M")

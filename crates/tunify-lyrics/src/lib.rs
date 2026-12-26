@@ -139,12 +139,7 @@ impl LyricsClient {
         Ok(Some(resp.json::<T>().await?))
     }
 
-    async fn query_exact(
-        &self,
-        track: &Track,
-        title: &str,
-        artist: &str,
-    ) -> Result<LyricsResult> {
+    async fn query_exact(&self, track: &Track, title: &str, artist: &str) -> Result<LyricsResult> {
         let dur_str = track.duration_secs.to_string();
         let mut params = vec![("track_name", title), ("artist_name", artist)];
         if let Some(album) = &track.album {
@@ -157,18 +152,16 @@ impl LyricsClient {
             params.push(("duration", dur_str.as_str()));
         }
 
-        let Some(body) = self.get_json_with_retry::<LrclibResponse>("/get", &params).await? else {
+        let Some(body) = self
+            .get_json_with_retry::<LrclibResponse>("/get", &params)
+            .await?
+        else {
             return Ok(empty_lyrics(&track.id));
         };
         Ok(build_result(&track.id, body))
     }
 
-    async fn query_search(
-        &self,
-        track: &Track,
-        title: &str,
-        artist: &str,
-    ) -> Result<LyricsResult> {
+    async fn query_search(&self, track: &Track, title: &str, artist: &str) -> Result<LyricsResult> {
         let q = if artist.is_empty() {
             title.to_string()
         } else {
@@ -372,9 +365,7 @@ fn build_result(track_id: &str, body: LrclibResponse) -> LyricsResult {
         .as_deref()
         .map(parse_lrc)
         .unwrap_or_default();
-    let plain_lyrics = body
-        .plain_lyrics
-        .filter(|s| !s.trim().is_empty());
+    let plain_lyrics = body.plain_lyrics.filter(|s| !s.trim().is_empty());
     let has_content = !synced_lines.is_empty() || plain_lyrics.is_some();
     LyricsResult {
         track_id: track_id.to_string(),
@@ -452,7 +443,10 @@ mod tests {
 
     #[test]
     fn cleans_title_noise_and_prefers_matching_duration_synced_lyrics() {
-        assert_eq!(clean_title("Midnight City (Official Video)"), "Midnight City");
+        assert_eq!(
+            clean_title("Midnight City (Official Video)"),
+            "Midnight City"
+        );
         assert_eq!(clean_artist("M83 - Topic"), "M83");
 
         let wrong_dur = LrclibResponse {
@@ -473,12 +467,18 @@ mod tests {
         };
         let picked = pick_best_candidate(vec![wrong_dur, exact_dur], "Midnight City", "M83", 243)
             .expect("expected matching candidate");
-        assert_eq!(picked.synced_lyrics.as_deref(), Some("[00:01.00]Album version"));
+        assert_eq!(
+            picked.synced_lyrics.as_deref(),
+            Some("[00:01.00]Album version")
+        );
     }
 
     #[test]
     fn unicode_normalize_and_loose_match_preserve_scripts() {
-        assert_eq!(normalize_loose("君の名は。 - 前前前世!"), "君の名は 前前前世");
+        assert_eq!(
+            normalize_loose("君の名は。 - 前前前世!"),
+            "君の名は 前前前世"
+        );
         assert!(loose_match("Café Del Mar", "café del mar"));
         assert!(loose_match("Прыжок в небо", "прыжок"));
         assert!(loose_match("तुम ही हो", "तुम ही हो"));

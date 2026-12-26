@@ -179,7 +179,10 @@ fn is_allowed_origin(origin: &str) -> bool {
 fn with_cors_headers(req_headers: &HeaderMap, mut resp: Response) -> Response {
     let h = resp.headers_mut();
     h.insert(header::VARY, HeaderValue::from_static("Origin"));
-    if let Some(origin_raw) = req_headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    if let Some(origin_raw) = req_headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
         if is_allowed_origin(origin_raw) {
             if let Ok(val) = HeaderValue::from_str(origin_raw.trim()) {
                 h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
@@ -495,7 +498,8 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, 
+            ok_json(
+                &headers,
                 engine
                     .import_youtube_playlist(args.url_or_id, args.playlist_name)
                     .await,
@@ -506,7 +510,8 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, 
+            ok_json(
+                &headers,
                 engine
                     .import_spotify_playlist(args.url_or_id, args.playlist_name)
                     .await,
@@ -529,14 +534,18 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, engine.sync_spotify_playlist(args.playlist_id).await)
+            ok_json(
+                &headers,
+                engine.sync_spotify_playlist(args.playlist_id).await,
+            )
         }
         "play_track" => {
             let args: PlayTrackArg = match parse_args(&body) {
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, 
+            ok_json(
+                &headers,
                 engine
                     .play_track(args.track, args.queue, args.start_index)
                     .await,
@@ -547,7 +556,8 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, 
+            ok_json(
+                &headers,
                 engine
                     .replace_queue_preserving_current(args.track, args.upcoming)
                     .await,
@@ -558,7 +568,8 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, 
+            ok_json(
+                &headers,
                 engine
                     .commit_ingested_track(
                         args.track,
@@ -575,7 +586,8 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, 
+            ok_json(
+                &headers,
                 engine
                     .report_playback_error(args.track_id, args.message)
                     .await,
@@ -605,7 +617,10 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, engine.enqueue_track(args.track, args.play_next).await)
+            ok_json(
+                &headers,
+                engine.enqueue_track(args.track, args.play_next).await,
+            )
         }
         "remove_from_queue" => {
             let args: IndexArg = match parse_args(&body) {
@@ -619,7 +634,10 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, engine.move_queue_item(args.from_index, args.to_index).await)
+            ok_json(
+                &headers,
+                engine.move_queue_item(args.from_index, args.to_index).await,
+            )
         }
         "clear_queue" => ok_json(&headers, engine.clear_queue().await),
         "get_playback_state" => ok_json(&headers, Ok(engine.get_playback_state())),
@@ -635,7 +653,8 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, 
+            ok_json(
+                &headers,
                 engine
                     .mobile_sync_audio(args.position_secs, args.duration_secs, args.ended)
                     .await,
@@ -662,7 +681,10 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, engine.create_playlist(args.name, args.description).await)
+            ok_json(
+                &headers,
+                engine.create_playlist(args.name, args.description).await,
+            )
         }
         "delete_playlist" => {
             let args: PlaylistIdArg = match parse_args(&body) {
@@ -683,7 +705,8 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, 
+            ok_json(
+                &headers,
                 engine
                     .add_track_to_playlist(args.playlist_id, args.track)
                     .await,
@@ -694,7 +717,8 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, 
+            ok_json(
+                &headers,
                 engine
                     .remove_track_from_playlist(args.playlist_id, args.position)
                     .await,
@@ -733,7 +757,8 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, 
+            ok_json(
+                &headers,
                 engine
                     .update_settings(args.settings, args.nvidia_api_key)
                     .await,
@@ -765,7 +790,8 @@ async fn handle_rpc(
                 Ok(a) => a,
                 Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(&headers, 
+            ok_json(
+                &headers,
                 engine
                     .ai_analyze_lyrics(args.track, args.lyrics, args.target_language)
                     .await,

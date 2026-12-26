@@ -596,7 +596,10 @@ impl TunifyEngine {
         track: Track,
         emit_sabr_event: bool,
     ) -> Result<PlaybackDispatch, String> {
-        *self.sabr_fallback_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .sabr_fallback_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let settings = self.db.load_settings().map_err(map_err)?;
         let (queue_snapshot, queue_index) = {
             let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -809,13 +812,19 @@ impl TunifyEngine {
                     let _ = self.toggle_play_pause().await;
                 } else {
                     self.audio.play();
-                    self.playback.lock().unwrap_or_else(|e| e.into_inner()).status = PlaybackStatus::Playing;
+                    self.playback
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .status = PlaybackStatus::Playing;
                     self.emit_playback();
                 }
             }
             "pause" => {
                 self.audio.pause();
-                self.playback.lock().unwrap_or_else(|e| e.into_inner()).status = PlaybackStatus::Paused;
+                self.playback
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .status = PlaybackStatus::Paused;
                 self.persist_session();
                 self.emit_playback();
             }
@@ -850,7 +859,10 @@ impl TunifyEngine {
                 .map(|si| !si.cached && si.proxy_url.contains("/stream/"))
                 .unwrap_or(false);
             if can_fallback && let Some(track) = pb.current_track.clone() {
-                let mut tried = self.sabr_fallback_id.lock().unwrap_or_else(|e| e.into_inner());
+                let mut tried = self
+                    .sabr_fallback_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if tried.as_deref() != Some(track.id.as_str()) {
                     *tried = Some(track.id.clone());
                     pb.status = PlaybackStatus::Loading;
@@ -998,7 +1010,9 @@ impl TunifyEngine {
     fn spotify_description(kind: SpotifyEntityKind) -> &'static str {
         match kind {
             SpotifyEntityKind::Album => "Imported Spotify album (matched via YouTube Music)",
-            SpotifyEntityKind::Artist => "Imported Spotify artist top tracks (matched via YouTube Music)",
+            SpotifyEntityKind::Artist => {
+                "Imported Spotify artist top tracks (matched via YouTube Music)"
+            }
             SpotifyEntityKind::Track => "Imported Spotify track (matched via YouTube Music)",
             SpotifyEntityKind::Csv => "Imported from Spotify CSV (matched via YouTube Music)",
             SpotifyEntityKind::Playlist => "Imported from Spotify (matched via YouTube Music)",
@@ -1034,7 +1048,11 @@ impl TunifyEngine {
             }
         }
         self.db
-            .replace_playlist_tracks(&created.id, &matched.tracks, matched.source_id.as_ref().map(|_| synced_at))
+            .replace_playlist_tracks(
+                &created.id,
+                &matched.tracks,
+                matched.source_id.as_ref().map(|_| synced_at),
+            )
             .map_err(map_err)?;
         let detail = self.db.get_playlist_detail(&created.id).map_err(map_err)?;
         let result = Self::build_spotify_import_result(detail, matched);
@@ -1684,7 +1702,9 @@ impl TunifyEngine {
         }
         self.db.save_settings(&clean_settings).map_err(map_err)?;
         self.audio.set_eq(&clean_settings.eq);
-        self.proxy.set_max_cache_mb(clean_settings.cache_max_mb).await;
+        self.proxy
+            .set_max_cache_mb(clean_settings.cache_max_mb)
+            .await;
         if let Some(key) = nvidia_api_key {
             let trimmed = key.trim();
             if !trimmed.is_empty() {
@@ -1816,12 +1836,7 @@ impl TunifyEngine {
             .await
             .map_err(map_err)?;
 
-        let queries: Vec<String> = suggestion
-            .search_queries
-            .iter()
-            .take(10)
-            .cloned()
-            .collect();
+        let queries: Vec<String> = suggestion.search_queries.iter().take(10).cloned().collect();
         let tracks = self
             .search_first_tracks_bounded(queries, MAX_AI_SEARCH_CONCURRENCY)
             .await;
@@ -1888,7 +1903,9 @@ mod tests {
 
     #[test]
     fn validates_ai_endpoint_scheme_and_loopback() {
-        assert!(validate_ai_endpoint("https://integrate.api.nvidia.com/v1/chat/completions").is_ok());
+        assert!(
+            validate_ai_endpoint("https://integrate.api.nvidia.com/v1/chat/completions").is_ok()
+        );
         assert!(validate_ai_endpoint("http://127.0.0.1:11434/v1/chat/completions").is_ok());
         assert!(validate_ai_endpoint("http://localhost:8080/v1").is_ok());
         assert!(validate_ai_endpoint("http://[::1]:8080/v1").is_ok());

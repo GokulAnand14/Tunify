@@ -119,8 +119,10 @@ impl AudioCache {
     }
 
     fn temp_part_path(&self, video_id: &str, safe_ext: &str) -> PathBuf {
-        self.dir
-            .join(format!(".{video_id}.{safe_ext}.{}.part", Uuid::new_v4().simple()))
+        self.dir.join(format!(
+            ".{video_id}.{safe_ext}.{}.part",
+            Uuid::new_v4().simple()
+        ))
     }
 
     pub async fn store_bytes(
@@ -910,21 +912,23 @@ async fn handle_yt_proxy(
                 (StatusCode::BAD_REQUEST, "invalid x-target-headers encoding").into_response(),
             );
         };
-        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw_hdrs)
+        let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(raw_hdrs)
         else {
             return with_cors_headers(
                 &headers,
-                (StatusCode::BAD_REQUEST, "x-target-headers must be a JSON object").into_response(),
+                (
+                    StatusCode::BAD_REQUEST,
+                    "x-target-headers must be a JSON object",
+                )
+                    .into_response(),
             );
         };
         for (k, v) in map {
             let Some(val_str) = v.as_str() else {
                 continue;
             };
-            if !is_allowed_yt_proxy_header(&k)
-                || val_str.contains('\r')
-                || val_str.contains('\n')
-            {
+            if !is_allowed_yt_proxy_header(&k) || val_str.contains('\r') || val_str.contains('\n') {
                 continue;
             }
             hdr_pairs.push((k, val_str.to_string()));
@@ -1427,21 +1431,27 @@ mod tests {
         assert_eq!(p.extension().and_then(|s| s.to_str()), Some("m4a"));
         assert_eq!(sanitize_ext("OPUS"), "opus");
         assert_eq!(sanitize_ext("exe"), "m4a");
-        assert!(resolve_redirect_url(
-            "https://www.youtube.com/test",
-            "https://127.0.0.1:8080/steal"
-        )
-        .is_none());
-        assert!(resolve_redirect_url(
-            "https://www.youtube.com/test",
-            "https://rr1---sn-abc.googlevideo.com/videoplayback"
-        )
-        .is_some());
-        assert!(resolve_redirect_url(
-            "https://www.youtube.com/test",
-            "http://www.youtube.com/downgrade"
-        )
-        .is_none());
+        assert!(
+            resolve_redirect_url(
+                "https://www.youtube.com/test",
+                "https://127.0.0.1:8080/steal"
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_redirect_url(
+                "https://www.youtube.com/test",
+                "https://rr1---sn-abc.googlevideo.com/videoplayback"
+            )
+            .is_some()
+        );
+        assert!(
+            resolve_redirect_url(
+                "https://www.youtube.com/test",
+                "http://www.youtube.com/downgrade"
+            )
+            .is_none()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

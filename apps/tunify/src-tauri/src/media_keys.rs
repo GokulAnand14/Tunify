@@ -152,11 +152,7 @@ impl MediaKeyBridge {
     pub fn shutdown(&self) {
         self.active.store(false, Ordering::Release);
         let _ = self.tx.send(MediaCommand::Shutdown);
-        let handle = self
-            .worker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let handle = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(handle) = handle {
             let _ = handle.join();
         }

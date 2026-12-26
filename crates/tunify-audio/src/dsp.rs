@@ -34,7 +34,9 @@ fn band_widths_octaves_array() -> [f64; 10] {
     }
     let mut widths = [0.0; 10];
     for (i, w) in widths.iter_mut().enumerate() {
-        let below = i.checked_sub(1).map_or(octaves[i] - 3.0, |idx| octaves[idx]);
+        let below = i
+            .checked_sub(1)
+            .map_or(octaves[i] - 3.0, |idx| octaves[idx]);
         let above = octaves.get(i + 1).copied().unwrap_or(octaves[i] + 1.0);
         *w = (octaves[i] - below) / 2.0 + (above - octaves[i]) / 2.0;
     }
@@ -131,12 +133,7 @@ impl Biquad {
 
 fn filters_for(gains: &[f64; 10], widths: &[f64; 10], sample_rate: f64) -> [Biquad; 10] {
     let mut out = [Biquad::passthrough(sample_rate); 10];
-    for (i, ((hz, width), gain)) in EQ_BANDS_HZ
-        .iter()
-        .zip(widths)
-        .zip(gains)
-        .enumerate()
-    {
+    for (i, ((hz, width), gain)) in EQ_BANDS_HZ.iter().zip(widths).zip(gains).enumerate() {
         if gain.abs() > f64::from(FLAT_THRESHOLD_DB) && f64::from(*hz) < sample_rate * 0.49 {
             out[i] = Biquad::peaking(f64::from(*hz), *width, *gain, sample_rate);
         }
@@ -184,7 +181,10 @@ fn solve_10x10(mut matrix: [[f64; 10]; 10], mut rhs: [f64; 10]) -> [f64; 10] {
 fn chain_at_rate(bands_db: &[f32; 10], sample_rate: f64) -> [Biquad; 10] {
     let widths = band_widths_octaves_array();
     let target: [f64; 10] = bands_db.map(f64::from);
-    if target.iter().all(|g| g.abs() <= f64::from(FLAT_THRESHOLD_DB)) {
+    if target
+        .iter()
+        .all(|g| g.abs() <= f64::from(FLAT_THRESHOLD_DB))
+    {
         return [Biquad::passthrough(sample_rate); 10];
     }
 

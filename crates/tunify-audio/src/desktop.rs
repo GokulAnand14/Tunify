@@ -13,7 +13,9 @@ use rodio::{
 use thiserror::Error;
 use tunify_core::EqSettings;
 
-use crate::dsp::{EqProcessor, FFT_SIZE, Limiter, SPECTRUM_BANDS, SharedEq, SpectrumAnalyser, shared_eq};
+use crate::dsp::{
+    EqProcessor, FFT_SIZE, Limiter, SPECTRUM_BANDS, SharedEq, SpectrumAnalyser, shared_eq,
+};
 
 #[derive(Debug, Error)]
 pub enum DesktopAudioError {
@@ -224,8 +226,12 @@ impl<S: Source> AudioMeterSource<S> {
         self.smooth_peak = (self.smooth_peak * 0.78).max(transient);
 
         let bands = self.spectrum.compute_bands(&self.fft_buf);
-        self.meter
-            .store(self.smooth_level, self.smooth_bass, self.smooth_peak, &bands);
+        self.meter.store(
+            self.smooth_level,
+            self.smooth_bass,
+            self.smooth_peak,
+            &bands,
+        );
 
         self.sum_sq = 0.0;
         self.bass_sum_sq = 0.0;
@@ -285,9 +291,11 @@ impl<S: Source> AudioMeterSource<S> {
                     (self.frame_in[ch] * fade).clamp(-full_scale, full_scale) as f32;
             }
         } else {
-            let limited =
-                self.limiter
-                    .process_stereo_frame(self.frame_in[0] * fade, self.frame_in[0] * fade, full_scale);
+            let limited = self.limiter.process_stereo_frame(
+                self.frame_in[0] * fade,
+                self.frame_in[0] * fade,
+                full_scale,
+            );
             self.frame_out[0] = limited[0] as f32;
         }
 

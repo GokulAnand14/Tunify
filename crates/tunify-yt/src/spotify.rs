@@ -1,5 +1,5 @@
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use reqwest::Client;
@@ -162,9 +162,11 @@ async fn read_capped_text(mut resp: reqwest::Response, max_bytes: usize) -> Resu
         }
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        YtError::InvalidPlaylist(format!("failed to read Spotify response: {e}"))
-    })? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| YtError::InvalidPlaylist(format!("failed to read Spotify response: {e}")))?
+    {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(YtError::InvalidPlaylist(
                 "Spotify response exceeded 2 MB size limit".to_string(),
@@ -172,9 +174,8 @@ async fn read_capped_text(mut resp: reqwest::Response, max_bytes: usize) -> Resu
         }
         buf.extend_from_slice(&chunk);
     }
-    String::from_utf8(buf).map_err(|e| {
-        YtError::InvalidPlaylist(format!("Spotify response was not valid UTF-8: {e}"))
-    })
+    String::from_utf8(buf)
+        .map_err(|e| YtError::InvalidPlaylist(format!("Spotify response was not valid UTF-8: {e}")))
 }
 
 fn is_valid_spotify_id(id: &str) -> bool {
@@ -369,9 +370,8 @@ pub fn parse_embed_html_for_kind(
         )
     })?;
 
-    let root: Value = serde_json::from_str(raw_json).map_err(|e| {
-        YtError::InvalidPlaylist(format!("invalid Spotify JSON payload: {e}"))
-    })?;
+    let root: Value = serde_json::from_str(raw_json)
+        .map_err(|e| YtError::InvalidPlaylist(format!("invalid Spotify JSON payload: {e}")))?;
 
     let page_props = root
         .pointer("/props/pageProps")
@@ -386,14 +386,12 @@ pub fn parse_embed_html_for_kind(
         }
     }
 
-    let entity = page_props
-        .pointer("/state/data/entity")
-        .ok_or_else(|| {
-            YtError::InvalidPlaylist(
-                "Spotify metadata unavailable. Private playlists and Liked Songs cannot be imported."
-                    .to_string(),
-            )
-        })?;
+    let entity = page_props.pointer("/state/data/entity").ok_or_else(|| {
+        YtError::InvalidPlaylist(
+            "Spotify metadata unavailable. Private playlists and Liked Songs cannot be imported."
+                .to_string(),
+        )
+    })?;
 
     let kind = entity
         .get("type")
@@ -408,7 +406,9 @@ pub fn parse_embed_html_for_kind(
             .or_else(|| entity.get("title").and_then(Value::as_str))
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| YtError::InvalidPlaylist("Spotify track is missing a title".to_string()))?
+            .ok_or_else(|| {
+                YtError::InvalidPlaylist("Spotify track is missing a title".to_string())
+            })?
             .to_string();
 
         let mut artists: Vec<String> = Vec::new();
@@ -467,11 +467,12 @@ pub fn parse_embed_html_for_kind(
             _ => "Spotify Playlist",
         });
 
-    let name = if kind == SpotifyEntityKind::Artist && !raw_name.to_lowercase().contains("top tracks") {
-        format!("{raw_name} — Top Tracks")
-    } else {
-        raw_name.to_string()
-    };
+    let name =
+        if kind == SpotifyEntityKind::Artist && !raw_name.to_lowercase().contains("top tracks") {
+            format!("{raw_name} — Top Tracks")
+        } else {
+            raw_name.to_string()
+        };
 
     let fallback_album_artists = if kind == SpotifyEntityKind::Album {
         entity
@@ -540,10 +541,7 @@ pub fn parse_embed_html_for_kind(
             continue;
         }
 
-        let subtitle = item
-            .get("subtitle")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let subtitle = item.get("subtitle").and_then(Value::as_str).unwrap_or("");
         let mut artists = split_artists(subtitle);
         if artists.is_empty() && !fallback_album_artists.is_empty() {
             artists = fallback_album_artists.clone();
@@ -687,11 +685,13 @@ pub fn parse_spotify_csv(
             .position(|h| candidates.iter().any(|c| h == c))
     };
 
-    let title_col = find_col(&["track name", "title", "track", "name", "song"]).ok_or_else(|| {
-        YtError::InvalidPlaylist(
-            "CSV is missing a track title column (expected 'Track Name' or 'Title')".to_string(),
-        )
-    })?;
+    let title_col =
+        find_col(&["track name", "title", "track", "name", "song"]).ok_or_else(|| {
+            YtError::InvalidPlaylist(
+                "CSV is missing a track title column (expected 'Track Name' or 'Title')"
+                    .to_string(),
+            )
+        })?;
     let artist_col = find_col(&[
         "artist name(s)",
         "artist name",
@@ -992,7 +992,14 @@ async fn match_parsed_spotify_items(
 ) -> Result<MatchedSpotifyPlaylist> {
     let total = parsed.tracks.len();
     let playlist_name = Some(parsed.name.clone());
-    emit_progress(&on_progress, "matching", 0, total, None, playlist_name.clone());
+    emit_progress(
+        &on_progress,
+        "matching",
+        0,
+        total,
+        None,
+        playlist_name.clone(),
+    );
 
     let semaphore = Arc::new(Semaphore::new(MATCH_CONCURRENCY));
     let completed = Arc::new(AtomicUsize::new(0));
@@ -1346,8 +1353,20 @@ mod tests {
             duration_secs: 188,
         };
         let candidates = vec![
-            sample_track("1", "VOGUE (Slowed + Reverb)", "Random Edits", 215, TrackSource::Youtube),
-            sample_track("2", "VOGUE (Acoustic Cover)", "Cover Artist", 190, TrackSource::Youtube),
+            sample_track(
+                "1",
+                "VOGUE (Slowed + Reverb)",
+                "Random Edits",
+                215,
+                TrackSource::Youtube,
+            ),
+            sample_track(
+                "2",
+                "VOGUE (Acoustic Cover)",
+                "Cover Artist",
+                190,
+                TrackSource::Youtube,
+            ),
             sample_track("3", "VOGUE", "Don Toliver", 188, TrackSource::YtMusic),
             sample_track("4", "VOGUE", "Don Toliver", 192, TrackSource::Youtube),
         ];
@@ -1455,9 +1474,8 @@ mod tests {
                 }
             }
         });
-        let html = format!(
-            r#"<script id="__NEXT_DATA__" type="application/json">{next_data}</script>"#
-        );
+        let html =
+            format!(r#"<script id="__NEXT_DATA__" type="application/json">{next_data}</script>"#);
         let parsed = parse_embed_html("exact100", &html).unwrap();
         assert_eq!(parsed.source_total, 100);
         assert!(!parsed.truncated_at_limit);
