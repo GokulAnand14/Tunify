@@ -1,15 +1,15 @@
 # Tunify
 
-**Current version:** v1.5.0 (Beta) (`1.5.0-beta` across desktop, Android, and web)
+**Current version:** v1.5.0-beta | **Live site:** [gatunify.vercel.app](https://gatunify.vercel.app) | **Web player:** [gatunify.vercel.app/play](https://gatunify.vercel.app/play) | **Downloads:** [GitHub Releases](https://github.com/GokulAnand14/Tunify/releases)
 
 Tunify is an open, ad-free, local-first music player for desktop, Android, and the web built with Rust, Tauri v2, Capacitor, and Svelte 5.
 
 ## What it does
 
-- **Direct streaming and disk caching.** Resolves YouTube and YouTube Music metadata and streams via `rustypipe` and a client-side SABR and Innertube fallback (`youtubei.js`, `googlevideo`, and `bgutils-js`), then caches audio on disk behind a localhost HTTP range proxy (`127.0.0.1`). Recent playback fixes move PO-token minting to `bgutils-js` `BotGuardClient` and `WebPoMinter`, add 12-second stall detection with automatic retries, and stream SABR chunks progressively into MediaSource Extensions on the web.
-- **Desktop, Android, and web playback.** Uses `symphonia` and `rodio` on desktop with OS media keys via `souvlaki` and real-time level metering. Uses `androidx.media3` ExoPlayer (`TunifyMediaService`) over a Rust JNI and localhost WebSocket RPC bridge on Android, paired with a WebView `BotGuardWorker`. Runs in desktop and mobile browsers at `/play` with Web Audio API and MSE playback, a YouTube IFrame fallback, IndexedDB storage, and an `/api/yt-proxy` endpoint.
-- **Playlists, library views, and Spotify import.** Organizes Playlists, Liked tracks, and Listening History with live track filtering, Track list and Vinyl shelf layouts, runtime totals, and JSON export or import. Imports public playlists from YouTube, YouTube Music, and Spotify (`open.spotify.com/playlist/...`, `spotify.link/...`, `spoti.fi/...`, `spotify:playlist:...`, or a playlist ID). Spotify imports read the public embed payload (up to 100 tracks, skipping non-track entries such as podcast episodes), score YouTube Music matches by title, artist, duration, and filter terms, and display a summary of matched and skipped tracks.
-- **In-app auto-updater.** Checks `GokulAnand14/Tunify` GitHub Releases on launch, on a background interval, and in **Settings -> Updates**. Desktop downloads and installs signed Tauri updater bundles (`latest.json`) with progress reporting and automatic relaunch. Android downloads the release `.apk` over HTTPS from GitHub into cache, verifies the APK ZIP header, requests install-unknown-apps permission if needed, and opens the Android package installer in-app.
+- **Direct streaming and disk caching.** Resolves YouTube and YouTube Music metadata and streams via `rustypipe` and a client-side SABR and Innertube fallback (`youtubei.js`, `googlevideo`, and `bgutils-js`), then caches audio on disk behind a capability-tokenized localhost HTTP range proxy (`127.0.0.1`). Uses `bgutils-js` `BotGuardClient` and `WebPoMinter` for PO-token minting, 12-second stall detection with automatic retries, and progressive SABR chunk streaming into MediaSource Extensions on the web.
+- **Desktop, Android, and web playback.** Uses `rodio` on desktop with a 10-band EQ/DSP engine (lock-free sync, preserved biquad delay lines, lookahead peak-hold limiter), OS media keys via `souvlaki`, single-instance lock, and rotating release logs. Uses `androidx.media3` ExoPlayer (`TunifyMediaService`) over a panic-guarded Rust JNI and localhost WebSocket RPC bridge on Android, paired with a hardened WebView `BotGuardWorker`. Runs in desktop and mobile browsers at [`/play`](https://gatunify.vercel.app/play) with Web Audio API and MSE playback, a YouTube IFrame fallback, cursor-scanned IndexedDB storage, and a hardened `/api/yt-proxy` endpoint.
+- **Playlists, library views, and Spotify import.** Organizes Playlists, Liked tracks, and Listening History with live track filtering, Track list and Vinyl shelf layouts, runtime totals, and transactional JSON export/import. Imports public playlists from YouTube, YouTube Music, and Spotify (`open.spotify.com/playlist/...`, `spotify.link/...`, `spoti.fi/...`, `spotify:playlist:...`, or a playlist ID). Spotify imports read the public embed payload (with Exportify CSV fallback support), score YouTube Music matches by title, artist, duration, and filter terms, and display a summary of matched and skipped tracks.
+- **In-app auto-updaters.** Checks `GokulAnand14/Tunify` GitHub Releases on launch, on a background interval, and in **Settings -> Updates**. Desktop installs signed Tauri updater bundles (`latest.json`) via Rust commands with strict repo/host URL allowlisting and channel/downgrade guards. Android downloads the release `.apk` over HTTPS with per-hop redirect validation, SHA-256 verification against release checksums, `PackageManager` archive/versionCode/signing-certificate checks, atomic replace, and persisted permission-resume flow. Web (`/play`) ships a prompt-mode PWA Service Worker that notifies users before updating and reloads cleanly on approval.
 - **Android Auto support.** `TunifyMediaService` implements `MediaLibraryService` and `MediaBrowserService` to expose Home, Liked tracks, Playlists, and the Queue in Android Auto, with custom like, shuffle, repeat, and radio actions plus rendered vinyl platter artwork (`VinylArtworkRenderer`).
 - **Incognito mode.** Stops recording listening history and skips disk or IndexedDB audio caching while enabled.
 - **Synced lyrics, SponsorBlock, and sleep timer.** Fetches time-synced LRC lyrics from LRCLIB with a YouTube captions fallback, skips SponsorBlock segments during playback with segment markers and hover tooltips on the waveform scrubber, and includes a sleep timer.
@@ -29,7 +29,7 @@ Tunify is an open, ad-free, local-first music player for desktop, Android, and t
 | `crates/tunify-android` | Rust JNI library (`libtunify_android.so`) embedding `TunifyEngine` for Android |
 | `crates/tunify-core` | Domain models, queue engine, and SQLite database |
 | `crates/tunify-yt` | YouTube and YouTube Music resolution, SponsorBlock lookups, and Spotify playlist matcher |
-| `crates/tunify-audio` | Disk cache, localhost HTTP range proxy, and desktop `rodio`/`symphonia` audio engine |
+| `crates/tunify-audio` | Disk cache, capability-tokenized localhost HTTP range proxy, 10-band EQ/DSP, and desktop `rodio` audio engine |
 | `crates/tunify-lyrics` | LRCLIB synced and plain lyrics client |
 | `crates/tunify-ai` | Opt-in NVIDIA NIM client and request log |
 
@@ -79,7 +79,7 @@ pnpm --filter @tunify/mobile cap:sync
 cd apps/mobile/android && ./gradlew assembleDebug
 ```
 
-Set `TUNIFY_ANDROID_ABIS=arm64-v8a` to build a single ABI during local development, or `TUNIFY_RUST_PROFILE=release` for release native libraries. Release APK signing reads `TUNIFY_ANDROID_KEYSTORE_PATH`, `TUNIFY_ANDROID_KEYSTORE_PASSWORD`, `TUNIFY_ANDROID_KEY_ALIAS`, and `TUNIFY_ANDROID_KEY_PASSWORD` in `apps/mobile/android/app/build.gradle`.
+Set `TUNIFY_ANDROID_ABIS=arm64-v8a` to build a single ABI during local development, or `TUNIFY_RUST_PROFILE=debug` for debug native libraries (release is the default). Release APK signing reads `TUNIFY_ANDROID_KEYSTORE_PATH`, `TUNIFY_ANDROID_KEYSTORE_PASSWORD`, `TUNIFY_ANDROID_KEY_ALIAS`, and `TUNIFY_ANDROID_KEY_PASSWORD` in `apps/mobile/android/app/build.gradle`.
 
 ## Running the website and web player
 
@@ -104,7 +104,7 @@ git tag v1.5.0-beta
 git push origin main --tags
 ```
 
-The [release workflow](.github/workflows/release.yml) builds signed desktop installers and updater metadata (`TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`), builds a signed Android release APK when `ANDROID_KEYSTORE_BASE64` and keystore secrets are set (falling back to a debug APK otherwise), and uploads the artifacts to the GitHub Release.
+The [release workflow](.github/workflows/release.yml) builds signed desktop installers and updater metadata (`TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`), builds a signed Android release APK with SHA-256 checksums and archived R8 mapping (`ANDROID_KEYSTORE_BASE64` and keystore secrets — failing loudly on stable tags if missing), and publishes the unified `latest.json` manifest to the GitHub Release.
 
 ## Contributing
 

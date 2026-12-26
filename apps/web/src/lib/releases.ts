@@ -72,6 +72,30 @@ function pickApkAsset(assets: GitHubAsset[]): GitHubAsset | undefined {
   );
 }
 
+function isPrereleaseRelease(r: GitHubReleasePayload): boolean {
+  if (r.prerelease) return true;
+  const tag = (r.tag_name ?? "").trim();
+  const base = tag.split("+")[0] ?? "";
+  return base.includes("-");
+}
+
+function compareSemverDesc(a: string | undefined, b: string | undefined): number {
+  const parse = (raw = "") => {
+    const clean = raw.trim().replace(/^[vV]/, "").split("+")[0] ?? "";
+    const [core = "", pre = ""] = clean.split("-", 2);
+    const [maj = 0, min = 0, pat = 0] = core.split(".").map((n) => Number.parseInt(n, 10) || 0);
+    return { maj, min, pat, pre };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa.maj !== pb.maj) return pb.maj - pa.maj;
+  if (pa.min !== pb.min) return pb.min - pa.min;
+  if (pa.pat !== pb.pat) return pb.pat - pa.pat;
+  if (!pa.pre && pb.pre) return -1;
+  if (pa.pre && !pb.pre) return 1;
+  return pb.pre.localeCompare(pa.pre);
+}
+
 export async function fetchLatestReleaseLinks(): Promise<ReleaseLinks> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 3500);
@@ -84,8 +108,15 @@ export async function fetchLatestReleaseLinks(): Promise<ReleaseLinks> {
     if (!resp.ok) return DEFAULT_RELEASE_LINKS;
 
     const list = (await resp.json()) as GitHubReleasePayload[];
-    const published = Array.isArray(list) ? list.filter((r) => !r.draft) : [];
-    const data = published.find((r) => !r.prerelease) ?? published[0];
+    const published = Array.isArray(list)
+      ? list.filter((r) => !r.draft).sort((a, b) => compareSemverDesc(a.tag_name, b.tag_name))
+      : [];
+    const latestOverall = published[0];
+    const latestStable = published.find((r) => !isPrereleaseRelease(r));
+    const data =
+      latestStable && latestOverall && compareSemverDesc(latestStable.tag_name, latestOverall.tag_name) <= 0
+        ? latestStable
+        : latestOverall;
     if (!data) return DEFAULT_RELEASE_LINKS;
     const assets = Array.isArray(data.assets) ? data.assets : [];
 
