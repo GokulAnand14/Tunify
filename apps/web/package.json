@@ -13,7 +13,7 @@
     "@tunify/shared-types": "workspace:*",
     "@tunify/ui": "workspace:*",
     "animejs": "^5.0.1",
-    "lucide-svelte": "^0.511.0",
+    "lucide-svelte": "^1.0.1",
     "youtubei.js": "^18.3.0"
   },
   "devDependencies": {
