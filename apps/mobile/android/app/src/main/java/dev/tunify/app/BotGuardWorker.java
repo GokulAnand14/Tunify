@@ -20,11 +20,15 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
@@ -32,11 +36,25 @@ import org.json.JSONObject;
 
 public final class BotGuardWorker {
     private static final String TAG = "TunifyBg";
+    private static final int MAX_REDIRECTS = 5;
     private static final String DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     private static final String SABR_HOST_URL = "https://m.youtube.com/tunify_sabr_host";
     private static final Pattern NONCE_PATTERN =
-        Pattern.compile("<script[^>]+\\bnonce=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
+        Pattern.compile("<script[^>]+\\bnonce=[\"']([A-Za-z0-9+/=_-]+)[\"']", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SCRIPT_CLOSE_PATTERN =
+        Pattern.compile("</script", Pattern.CASE_INSENSITIVE);
+
+    private static final class PendingSabrFetch {
+        final String reqId;
+        final Runnable task;
+
+        PendingSabrFetch(String reqId, Runnable task) {
+            this.reqId = reqId;
+            this.task = task;
+        }
+    }
+
     private final Context appContext;
     private final String watchUserAgent;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -44,9 +62,11 @@ public final class BotGuardWorker {
     private WebView watchWebView;
     private String proxyBaseUrl = "";
     private boolean scriptInjected = false;
+    private boolean scriptInjecting = false;
+    private boolean bgPageLoadFailed = false;
     private boolean watchHostReady = false;
-    private final List<Runnable> pendingSabrFetches = new ArrayList<>();
-    private volatile String activeWatchReqId;
+    private final List<PendingSabrFetch> pendingSabrFetches = new ArrayList<>();
+    private final AtomicReference<String> activeWatchReqId = new AtomicReference<>(null);
     private volatile String activeWatchVideoId;
 
     public BotGuardWorker(Context context) {
@@ -85,18 +105,38 @@ public final class BotGuardWorker {
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         settings.setUserAgentString(DESKTOP_UA);
         wv.layout(0, 0, 1280, 720);
+        wv.onResume();
+        wv.resumeTimers();
 
         wv.addJavascriptInterface(new JsBridge(this), "__tunifyBgBridge");
         wv.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                if (isYoutubeHttpsUrl(url)) {
+                    bgPageLoadFailed = false;
+                }
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
-                if (scriptInjected || url == null || !url.contains("youtube.com")) {
+                if (scriptInjected || scriptInjecting || bgPageLoadFailed || !isYoutubeHttpsUrl(url)) {
                     return;
                 }
-                scriptInjected = true;
-                String script = loadBgWorkerScript().replace("__TUNIFY_PROXY_BASE__", proxyBaseUrl);
+                String rawScript = loadBgWorkerScript();
+                if (rawScript.isEmpty()) {
+                    Log.e(TAG, "bg_worker.js asset is empty; aborting injection");
+                    TunifyNative.nativeBgReady(false, "Missing bg_worker.js asset");
+                    return;
+                }
+                scriptInjecting = true;
+                String script = rawScript.replace("__TUNIFY_PROXY_BASE__", escapeJsString(proxyBaseUrl));
                 Log.i(TAG, "Injecting bg_worker.js on " + url);
-                view.evaluateJavascript(script, null);
+                view.evaluateJavascript(script, result -> {
+                    scriptInjecting = false;
+                    if (!bgPageLoadFailed) {
+                        scriptInjected = true;
+                    }
+                });
             }
 
             @Override
@@ -106,6 +146,9 @@ public final class BotGuardWorker {
                 WebResourceError error
             ) {
                 if (request != null && request.isForMainFrame()) {
+                    bgPageLoadFailed = true;
+                    scriptInjecting = false;
+                    scriptInjected = false;
                     Log.e(TAG, "BotGuard WebView page load failed: " + error.getDescription());
                     TunifyNative.nativeBgReady(false, String.valueOf(error.getDescription()));
                 }
@@ -118,14 +161,17 @@ public final class BotGuardWorker {
 
     public void handleCommandJson(String json) {
         mainHandler.post(() -> {
-            if (webView == null) {
-                return;
-            }
             try {
                 JSONObject obj = new JSONObject(json);
                 String action = obj.optString("action", "");
+                if (webView == null) {
+                    notifyCommandUnavailable(action, obj.optString("reqId", ""), "BotGuard WebView not initialized");
+                    return;
+                }
                 if ("reinit".equals(action)) {
                     if (!scriptInjected) {
+                        bgPageLoadFailed = false;
+                        scriptInjecting = false;
                         webView.loadUrl("https://www.youtube.com/robots.txt");
                     } else {
                         webView.evaluateJavascript("window.__tunifyReinit && window.__tunifyReinit();", null);
@@ -150,6 +196,18 @@ public final class BotGuardWorker {
         });
     }
 
+    private static void notifyCommandUnavailable(String action, String reqId, String reason) {
+        if ("reinit".equals(action)) {
+            TunifyNative.nativeBgReady(false, reason);
+        } else if ("mint".equals(action)) {
+            TunifyNative.nativeBgMinted(reqId, false, "", reason);
+        } else if ("extract_watch".equals(action)) {
+            TunifyNative.nativeWatchSabr(reqId, false, "", reason);
+        } else if ("sabr_fetch".equals(action)) {
+            TunifyNative.nativeSabrFetch(reqId, false, "", reason);
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private void ensureWatchWebView() {
         if (watchWebView != null) {
@@ -164,8 +222,10 @@ public final class BotGuardWorker {
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         settings.setUserAgentString(watchUserAgent);
         CookieManager.getInstance().setAcceptCookie(true);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false);
         wv.layout(0, 0, 1280, 720);
+        wv.onResume();
+        wv.resumeTimers();
         wv.addJavascriptInterface(new JsBridge(this), "__tunifyBgBridge");
         wv.setWebViewClient(new WebViewClient() {
             @Override
@@ -189,15 +249,14 @@ public final class BotGuardWorker {
                         && (url.startsWith("https://m.youtube.com/watch")
                             || url.startsWith("https://www.youtube.com/watch"))
                 ) {
-                    String reqId = activeWatchReqId;
+                    String reqId = activeWatchReqId.get();
                     String vid = activeWatchVideoId;
                     if (reqId != null && vid != null) {
                         WebResourceResponse injected = fetchAndInjectWatchHtml(url, reqId, vid);
                         if (injected != null) {
                             return injected;
                         }
-                        if (reqId.equals(activeWatchReqId)) {
-                            activeWatchReqId = null;
+                        if (activeWatchReqId.compareAndSet(reqId, null)) {
                             Log.w(TAG, "Watch HTML injection failed for reqId=" + reqId + ", failing fast");
                             TunifyNative.nativeWatchSabr(
                                 reqId,
@@ -237,7 +296,13 @@ public final class BotGuardWorker {
                 WebResourceError error
             ) {
                 if (request != null && request.isForMainFrame()) {
-                    String reqId = activeWatchReqId;
+                    String errUrl = request.getUrl() != null ? request.getUrl().toString() : "";
+                    if (errUrl.startsWith(SABR_HOST_URL)) {
+                        watchHostReady = false;
+                        failAndClearPendingSabrFetches("SABR host page load error: " + error.getDescription());
+                        return;
+                    }
+                    String reqId = activeWatchReqId.getAndSet(null);
                     if (reqId != null) {
                         Log.e(TAG, "Watch WebView load error: " + error.getDescription());
                         TunifyNative.nativeWatchSabr(reqId, false, "", String.valueOf(error.getDescription()));
@@ -255,8 +320,11 @@ public final class BotGuardWorker {
         }
         ensureWatchWebView();
         watchHostReady = false;
-        pendingSabrFetches.clear();
-        activeWatchReqId = reqId;
+        failAndClearPendingSabrFetches("Reset for new watch extract");
+        String prevReqId = activeWatchReqId.getAndSet(reqId);
+        if (prevReqId != null && !prevReqId.equals(reqId)) {
+            TunifyNative.nativeWatchSabr(prevReqId, false, "", "Superseded by newer watch extract request");
+        }
         activeWatchVideoId = videoId;
         String watchUrl = "https://m.youtube.com/watch?v=" + Uri.encode(videoId);
         Log.i(TAG, "Starting watch SABR extract reqId=" + reqId + " videoId=" + videoId);
@@ -274,7 +342,7 @@ public final class BotGuardWorker {
         if (watchHostReady) {
             task.run();
         } else {
-            pendingSabrFetches.add(task);
+            pendingSabrFetches.add(new PendingSabrFetch(reqId, task));
         }
     }
 
@@ -282,10 +350,21 @@ public final class BotGuardWorker {
         if (!watchHostReady || pendingSabrFetches.isEmpty()) {
             return;
         }
-        List<Runnable> tasks = new ArrayList<>(pendingSabrFetches);
+        List<PendingSabrFetch> tasks = new ArrayList<>(pendingSabrFetches);
         pendingSabrFetches.clear();
-        for (Runnable task : tasks) {
-            task.run();
+        for (PendingSabrFetch item : tasks) {
+            item.task.run();
+        }
+    }
+
+    private void failAndClearPendingSabrFetches(String reason) {
+        if (pendingSabrFetches.isEmpty()) {
+            return;
+        }
+        List<PendingSabrFetch> pending = new ArrayList<>(pendingSabrFetches);
+        pendingSabrFetches.clear();
+        for (PendingSabrFetch item : pending) {
+            TunifyNative.nativeSabrFetch(item.reqId, false, "", reason);
         }
     }
 
@@ -324,11 +403,42 @@ public final class BotGuardWorker {
         watchWebView.evaluateJavascript(js, null);
     }
 
+    private static boolean isYoutubeHttpsUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty()) {
+            return false;
+        }
+        try {
+            URI uri = new URI(rawUrl);
+            if (!"https".equalsIgnoreCase(uri.getScheme())) {
+                return false;
+            }
+            if (uri.getRawUserInfo() != null && !uri.getRawUserInfo().isEmpty()) {
+                return false;
+            }
+            int port = uri.getPort();
+            if (port != -1 && port != 443) {
+                return false;
+            }
+            String host = uri.getHost();
+            if (host == null || host.isEmpty()) {
+                return false;
+            }
+            String lower = host.toLowerCase(Locale.ROOT);
+            return "youtube.com".equals(lower) || lower.endsWith(".youtube.com");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private WebResourceResponse fetchAndInjectWatchHtml(String urlStr, String reqId, String videoId) {
         HttpURLConnection conn = null;
         try {
             String currentUrl = urlStr;
-            for (int hop = 0; hop < 5; hop++) {
+            for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+                if (!isYoutubeHttpsUrl(currentUrl)) {
+                    Log.w(TAG, "Blocked watch HTML redirect off youtube.com");
+                    return null;
+                }
                 conn = (HttpURLConnection) new URL(currentUrl).openConnection();
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(6000);
@@ -360,15 +470,17 @@ public final class BotGuardWorker {
             if (conn == null) {
                 return null;
             }
-            InputStream rawStream = conn.getInputStream();
-            if ("gzip".equalsIgnoreCase(conn.getContentEncoding())) {
-                rawStream = new GZIPInputStream(rawStream);
-            }
+            boolean isGzip = "gzip".equalsIgnoreCase(conn.getContentEncoding());
             ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = rawStream.read(buf)) != -1) {
-                out.write(buf, 0, n);
+            try (
+                InputStream netStream = conn.getInputStream();
+                InputStream rawStream = isGzip ? new GZIPInputStream(netStream) : netStream
+            ) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = rawStream.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
             }
             String html = out.toString(StandardCharsets.UTF_8.name());
             String hookJs = loadAssetText("watch_hook.js")
@@ -455,7 +567,48 @@ public final class BotGuardWorker {
     }
 
     private static String escapeJsString(String val) {
-        return val.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "").replace("\r", "");
+        if (val == null) {
+            return "";
+        }
+        String escaped = val
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("'", "\\'")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029");
+        return SCRIPT_CLOSE_PATTERN.matcher(escaped).replaceAll("<\\\\/script");
+    }
+
+    private static String mergeCookieHeaders(String... cookieHeaders) {
+        Map<String, String> cookies = new LinkedHashMap<>();
+        for (String header : cookieHeaders) {
+            if (header == null || header.isEmpty()) {
+                continue;
+            }
+            String[] parts = header.split(";");
+            for (String part : parts) {
+                String trimmed = part.trim();
+                int eq = trimmed.indexOf('=');
+                if (eq <= 0) {
+                    continue;
+                }
+                String name = trimmed.substring(0, eq).trim();
+                String value = trimmed.substring(eq + 1).trim();
+                if (!name.isEmpty()) {
+                    cookies.putIfAbsent(name, value);
+                }
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> entry : cookies.entrySet()) {
+            if (sb.length() > 0) {
+                sb.append("; ");
+            }
+            sb.append(entry.getKey()).append('=').append(entry.getValue());
+        }
+        return sb.toString();
     }
 
     public void destroy() {
@@ -464,8 +617,14 @@ public final class BotGuardWorker {
                 webView.destroy();
                 webView = null;
             }
+            scriptInjected = false;
+            scriptInjecting = false;
             watchHostReady = false;
-            pendingSabrFetches.clear();
+            String pendingWatch = activeWatchReqId.getAndSet(null);
+            if (pendingWatch != null) {
+                TunifyNative.nativeWatchSabr(pendingWatch, false, "", "BotGuardWorker destroyed");
+            }
+            failAndClearPendingSabrFetches("BotGuardWorker destroyed");
             if (watchWebView != null) {
                 watchWebView.destroy();
                 watchWebView = null;
@@ -518,8 +677,7 @@ public final class BotGuardWorker {
         public void onWatchSabr(String reqId, boolean ok, String payloadJson, String error) {
             Log.i(TAG, "WatchSabr reqId=" + reqId + " ok=" + ok + " err=" + error);
             worker.mainHandler.post(() -> {
-                if (worker.watchWebView != null && reqId != null && reqId.equals(worker.activeWatchReqId)) {
-                    worker.activeWatchReqId = null;
+                if (reqId != null && worker.activeWatchReqId.compareAndSet(reqId, null) && worker.watchWebView != null) {
                     worker.watchHostReady = false;
                     worker.watchWebView.stopLoading();
                     worker.watchWebView.loadUrl(SABR_HOST_URL);
@@ -534,13 +692,7 @@ public final class BotGuardWorker {
                 String mYtCookies = CookieManager.getInstance().getCookie("https://m.youtube.com");
                 String ytCookies = CookieManager.getInstance().getCookie("https://www.youtube.com");
                 String gvCookies = CookieManager.getInstance().getCookie("https://googlevideo.com");
-                String mergedCookies = mYtCookies != null ? mYtCookies : "";
-                if (ytCookies != null && !ytCookies.isEmpty() && !mergedCookies.contains(ytCookies)) {
-                    mergedCookies = mergedCookies.isEmpty() ? ytCookies : mergedCookies + "; " + ytCookies;
-                }
-                if (gvCookies != null && !gvCookies.isEmpty() && !mergedCookies.contains(gvCookies)) {
-                    mergedCookies = mergedCookies.isEmpty() ? gvCookies : mergedCookies + "; " + gvCookies;
-                }
+                String mergedCookies = mergeCookieHeaders(mYtCookies, ytCookies, gvCookies);
                 obj.put("cookies", mergedCookies);
                 Log.i(
                     TAG,

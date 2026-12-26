@@ -45,10 +45,10 @@
       face: "#eb3223",
       ink: "#ffffff",
       accent: "#f2efe9",
-      rimText: "MASTER PRESSING · WINDOWS .EXE · ANDROID .APK · V1.0.0 BETA ·",
+      rimText: "MASTER PRESSING · WINDOWS .EXE · ANDROID .APK · V1.5.0 BETA ·",
       side: "SIDE A · 02",
       title: "PRESSINGS",
-      sub: "TNF-100 // EXE + APK + WEB",
+      sub: "TNF-150 // EXE + APK + WEB",
       waxTint: "rgba(242, 239, 233, 0.13)",
     },
     {
@@ -155,6 +155,18 @@
 
   let stateAnimatable: ReturnType<typeof createAnimatable> | null = null;
   let ambientTimer: ReturnType<typeof createTimer> | null = null;
+  let lastAmbientMs = 0;
+  let docHidden = false;
+
+  function syncAmbientTimerState() {
+    if (!ambientTimer) return;
+    if (isSpinning && !reducedMotion && !docHidden) {
+      lastAmbientMs = performance.now();
+      ambientTimer.play();
+    } else {
+      ambientTimer.pause();
+    }
+  }
 
   function syncTransforms() {
     if (!platterEl || !tonearmEl || !sheenEl) return;
@@ -178,6 +190,11 @@
 
     (stateAnimatable as unknown as Record<string, (v: number) => void>).scrollDeg(scrollDrivenDeg);
     (stateAnimatable as unknown as Record<string, (v: number) => void>).armDeg(targetArmDeg);
+  });
+
+  $effect(() => {
+    void isSpinning;
+    syncAmbientTimerState();
   });
 
   // Subtle physical label pulse when switching between sections 01..05
@@ -209,10 +226,17 @@
   onMount(() => {
     const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
     reducedMotion = mq.matches;
+    docHidden = document.hidden;
     const onMq = (e: MediaQueryListEvent) => {
       reducedMotion = e.matches;
+      syncAmbientTimerState();
+    };
+    const onVisibilityChange = () => {
+      docHidden = document.hidden;
+      syncAmbientTimerState();
     };
     mq.addEventListener("change", onMq);
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     stateAnimatable = createAnimatable(animState, {
       scrollDeg: { duration: 420, ease: "out(3)" },
@@ -250,20 +274,21 @@
       );
     }
 
-    let lastMs = performance.now();
+    lastAmbientMs = performance.now();
     ambientTimer = createTimer({
       loop: true,
-      autoplay: true,
+      autoplay: false,
       onUpdate: () => {
         const now = performance.now();
-        const dt = Math.min((now - lastMs) / 1000, 0.05);
-        lastMs = now;
-        if (isSpinning && !reducedMotion) {
+        const dt = Math.min((now - lastAmbientMs) / 1000, 0.05);
+        lastAmbientMs = now;
+        if (isSpinning && !reducedMotion && !docHidden) {
           ambientSpinDeg = (ambientSpinDeg + 34 * dt) % 36000;
           syncTransforms();
         }
       },
     });
+    syncAmbientTimerState();
 
     mounted = true;
     prevSectionIdx = activeIndex;
@@ -271,6 +296,7 @@
 
     return () => {
       mq.removeEventListener("change", onMq);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       stateAnimatable?.revert();
       ambientTimer?.pause();
     };
@@ -887,13 +913,18 @@
     outline: none;
   }
 
-  .chapter-pip:focus,
   .chapter-pip:focus-visible {
     outline: none;
   }
 
+  .chapter-pip:focus-visible .pip-hit {
+    stroke: var(--accent);
+    stroke-width: 2;
+  }
+
   .chapter-pip:focus-visible .pip-label {
     fill: var(--accent);
+    font-weight: 700;
     text-decoration: underline;
   }
 

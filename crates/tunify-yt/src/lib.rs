@@ -18,11 +18,13 @@ use tunify_core::{
 use url::Url;
 
 pub mod spotify;
-pub use spotify::MatchedSpotifyPlaylist;
+pub use spotify::{MatchedSpotifyPlaylist, SpotifyProgressCallback, SpotifyTarget};
 
 const SPONSORBLOCK_API: &str = "https://sponsor.ajay.app/api/skipSegments";
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(300);
 const SEARCH_CACHE_MAX: usize = 128;
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(240);
+const STREAM_CACHE_MAX: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum YtError {
@@ -46,6 +48,7 @@ pub struct ResolvedAudioStream {
     pub format: String,
     pub bitrate_kbps: u32,
     pub source_host: String,
+    pub user_agent: Option<String>,
     pub loudness_db: Option<f32>,
     pub sponsorblock_segments: Vec<SponsorSegment>,
 }
@@ -63,6 +66,45 @@ pub struct YouTubeClient {
     search_cache: Arc<RwLock<HashMap<String, (Instant, Vec<Track>)>>>,
     suggestion_cache: Arc<RwLock<HashMap<String, (Instant, SearchSuggestions)>>>,
     home_cache: Arc<RwLock<Option<(Instant, Vec<Track>)>>>,
+    stream_cache: Arc<RwLock<HashMap<String, (Instant, ResolvedAudioStream)>>>,
+}
+
+fn evict_oldest_half<V>(map: &mut HashMap<String, (Instant, V)>, max_len: usize) {
+    if map.len() < max_len {
+        return;
+    }
+    let to_remove = (map.len() / 2).max(1);
+    let mut keys_by_age: Vec<(Instant, String)> = map
+        .iter()
+        .map(|(k, (at, _))| (*at, k.clone()))
+        .collect();
+    keys_by_age.sort_by_key(|(at, _)| *at);
+    for (_, key) in keys_by_age.into_iter().take(to_remove) {
+        map.remove(&key);
+    }
+}
+
+fn stream_cache_key(video_id: &str, quality: AudioQuality, sponsorblock_enabled: bool) -> String {
+    format!("{video_id}:{quality:?}:{sponsorblock_enabled}")
+}
+
+fn filter_sponsorblock_segments(entries: Vec<SponsorBlockEntry>) -> Vec<SponsorSegment> {
+    entries
+        .into_iter()
+        .filter_map(|e| {
+            let start = e.segment[0];
+            let end = e.segment[1];
+            if start.is_finite() && end.is_finite() && end > start && start >= 0.0 {
+                Some(SponsorSegment {
+                    start_secs: start,
+                    end_secs: end,
+                    category: e.category,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 impl YouTubeClient {
@@ -76,9 +118,10 @@ impl YouTubeClient {
         }
         let rp = builder.build()?;
         let http = Client::builder()
-            .timeout(Duration::from_millis(1800))
-            .pool_max_idle_per_host(8)
-            .user_agent("Tunify/0.1")
+            .timeout(Duration::from_millis(1600))
+            .pool_max_idle_per_host(12)
+            .tcp_nodelay(true)
+            .user_agent("Tunify/1.5")
             .build()
             .expect("reqwest client build failed");
         Ok(Self {
@@ -87,6 +130,7 @@ impl YouTubeClient {
             search_cache: Arc::new(RwLock::new(HashMap::new())),
             suggestion_cache: Arc::new(RwLock::new(HashMap::new())),
             home_cache: Arc::new(RwLock::new(None)),
+            stream_cache: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -122,9 +166,7 @@ impl YouTubeClient {
 
         {
             let mut guard = self.search_cache.write().await;
-            if guard.len() >= SEARCH_CACHE_MAX {
-                guard.clear();
-            }
+            evict_oldest_half(&mut guard, SEARCH_CACHE_MAX);
             guard.insert(cache_key, (Instant::now(), tracks.clone()));
         }
         Ok(tracks)
@@ -165,9 +207,7 @@ impl YouTubeClient {
 
         {
             let mut guard = self.suggestion_cache.write().await;
-            if guard.len() >= SEARCH_CACHE_MAX {
-                guard.clear();
-            }
+            evict_oldest_half(&mut guard, SEARCH_CACHE_MAX);
             guard.insert(cache_key, (Instant::now(), sug.clone()));
         }
         Ok(sug)
@@ -244,35 +284,122 @@ impl YouTubeClient {
         spotify::import_spotify_playlist(self, input).await
     }
 
+    pub async fn import_spotify_url_with_progress(
+        &self,
+        input: &str,
+        on_progress: Option<SpotifyProgressCallback>,
+    ) -> Result<MatchedSpotifyPlaylist> {
+        spotify::import_spotify_url_with_progress(self, input, on_progress).await
+    }
+
+    pub async fn import_spotify_target_with_progress(
+        &self,
+        target: SpotifyTarget,
+        on_progress: Option<SpotifyProgressCallback>,
+    ) -> Result<MatchedSpotifyPlaylist> {
+        spotify::import_spotify_target_with_progress(self, target, on_progress).await
+    }
+
+    pub async fn import_spotify_csv_with_progress(
+        &self,
+        csv_content: &str,
+        playlist_name: Option<&str>,
+        on_progress: Option<SpotifyProgressCallback>,
+    ) -> Result<MatchedSpotifyPlaylist> {
+        spotify::import_spotify_csv_with_progress(self, csv_content, playlist_name, on_progress)
+            .await
+    }
+
     pub async fn resolve_audio_stream(
         &self,
         video_id: &str,
         quality: AudioQuality,
         sponsorblock_enabled: bool,
     ) -> Result<ResolvedAudioStream> {
+        let cache_key = stream_cache_key(video_id, quality, sponsorblock_enabled);
+        {
+            let guard = self.stream_cache.read().await;
+            if let Some((at, cached)) = guard.get(&cache_key) {
+                if at.elapsed() < STREAM_CACHE_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
         let sb_future = async {
             if sponsorblock_enabled {
-                self.fetch_sponsorblock_segments(video_id).await
+                tokio::time::timeout(
+                    Duration::from_millis(750),
+                    self.fetch_sponsorblock_segments(video_id),
+                )
+                .await
+                .unwrap_or_default()
             } else {
                 Vec::new()
             }
         };
 
         let player_future = async {
-            let preferred_clients = [ClientType::Ios, ClientType::Android, ClientType::Desktop];
-            match self
-                .rp
-                .query()
-                .player_from_clients(video_id, &preferred_clients)
-                .await
-            {
-                Ok(p) => Ok(p),
-                Err(_) => self.rp.query().player(video_id).await,
+            let clients = [
+                ClientType::Ios,
+                ClientType::Tv,
+                ClientType::Desktop,
+                ClientType::Android,
+            ];
+            let mut set = tokio::task::JoinSet::new();
+            for client in clients {
+                let rp = self.rp.clone();
+                let http = self.http.clone();
+                let vid = video_id.to_string();
+                set.spawn(async move {
+                    match rp.query().player_from_client(&vid, client).await {
+                        Ok(p) => {
+                            let ua = rp.query().user_agent(client).into_owned();
+                            if let Some(stream) = select_best_stream(&p.audio_streams, quality) {
+                                if Self::probe_stream_range_with_client(&http, &stream.url, &ua).await {
+                                    return Ok((p, Some(ua)));
+                                }
+                                tracing::warn!(video_id = %vid, ?client, "resolved stream failed range probe");
+                                Err(YtError::NoPlayableStream(vid))
+                            } else {
+                                tracing::debug!(video_id = %vid, ?client, "player returned no audio streams");
+                                Err(YtError::NoPlayableStream(vid))
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(video_id = %vid, ?client, error = %err, "player_from_client failed");
+                            Err(YtError::RustyPipe(err))
+                        }
+                    }
+                });
             }
+
+            let mut last_err: Option<YtError> = None;
+            while let Some(res) = set.join_next().await {
+                match res {
+                    Ok(Ok(winner)) => {
+                        set.abort_all();
+                        return Ok(winner);
+                    }
+                    Ok(Err(err)) => last_err = Some(err),
+                    Err(join_err) => {
+                        tracing::debug!(error = %join_err, "client race task failed");
+                    }
+                }
+            }
+
+            if let Ok(p) = self.rp.query().player(video_id).await {
+                if let Some(stream) = select_best_stream(&p.audio_streams, quality) {
+                    if Self::probe_stream_range_with_client(&self.http, &stream.url, "Tunify/1.5").await {
+                        return Ok((p, None));
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| YtError::NoPlayableStream(video_id.to_string())))
         };
 
         let (player_res, sponsorblock_segments) = tokio::join!(player_future, sb_future);
-        let player = player_res?;
+        let (player, user_agent) = player_res?;
 
         let stream = select_best_stream(&player.audio_streams, quality)
             .ok_or_else(|| YtError::NoPlayableStream(video_id.to_string()))?;
@@ -287,7 +414,6 @@ impl YouTubeClient {
             AudioCodec::Opus => "opus".to_string(),
             AudioCodec::Ac3 => "ac-3".to_string(),
             AudioCodec::Ec3 => "ec-3".to_string(),
-            AudioCodec::Unknown => stream.mime.clone(),
             _ => stream.mime.clone(),
         };
 
@@ -297,16 +423,58 @@ impl YouTubeClient {
             _ => "audio".to_string(),
         };
 
-        Ok(ResolvedAudioStream {
+        let resolved = ResolvedAudioStream {
             video_id: video_id.to_string(),
             stream_url: stream.url.clone(),
             codec,
             format,
             bitrate_kbps: (stream.average_bitrate.max(stream.bitrate)) / 1000,
             source_host,
+            user_agent,
             loudness_db: stream.loudness_db,
             sponsorblock_segments,
-        })
+        };
+
+        {
+            let mut guard = self.stream_cache.write().await;
+            if guard.len() >= STREAM_CACHE_MAX {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            guard.insert(cache_key, (Instant::now(), resolved.clone()));
+        }
+
+        Ok(resolved)
+    }
+
+    async fn probe_stream_range_with_client(
+        http: &Client,
+        stream_url: &str,
+        user_agent: &str,
+    ) -> bool {
+        let resp = match http
+            .get(stream_url)
+            .header(reqwest::header::USER_AGENT, user_agent)
+            .header(reqwest::header::RANGE, "bytes=0-511")
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        resp.status().is_success() && !ct.contains("text/") && !ct.contains("mpegurl")
     }
 
     pub async fn fetch_sponsorblock_segments(&self, video_id: &str) -> Vec<SponsorSegment> {
@@ -327,22 +495,7 @@ impl YouTubeClient {
             Err(_) => return Vec::new(),
         };
 
-        entries
-            .into_iter()
-            .filter_map(|e| {
-                let start = e.segment[0];
-                let end = e.segment[1];
-                if end > start && start >= 0.0 {
-                    Some(SponsorSegment {
-                        start_secs: start,
-                        end_secs: end,
-                        category: e.category,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect()
+        filter_sponsorblock_segments(entries)
     }
 }
 
@@ -482,5 +635,59 @@ mod tests {
                 .bitrate,
             64_000
         );
+    }
+
+    #[test]
+    fn stream_cache_key_includes_sponsorblock_flag() {
+        let on = stream_cache_key("abc", AudioQuality::High, true);
+        let off = stream_cache_key("abc", AudioQuality::High, false);
+        assert_ne!(on, off);
+        assert_eq!(on, "abc:High:true");
+        assert_eq!(off, "abc:High:false");
+    }
+
+    #[test]
+    fn evict_oldest_half_keeps_newest_entries() {
+        let base = Instant::now();
+        let mut map = HashMap::new();
+        for i in 0..4u64 {
+            map.insert(format!("k{i}"), (base + Duration::from_secs(i), i));
+        }
+        evict_oldest_half(&mut map, 4);
+        assert_eq!(map.len(), 2);
+        assert!(!map.contains_key("k0"));
+        assert!(!map.contains_key("k1"));
+        assert!(map.contains_key("k2"));
+        assert!(map.contains_key("k3"));
+    }
+
+    #[test]
+    fn sponsorblock_filters_non_finite_and_invalid_segments() {
+        let entries = vec![
+            SponsorBlockEntry {
+                segment: [f64::NAN, 10.0],
+                category: "intro".into(),
+            },
+            SponsorBlockEntry {
+                segment: [2.0, f64::INFINITY],
+                category: "outro".into(),
+            },
+            SponsorBlockEntry {
+                segment: [-1.0, 5.0],
+                category: "sponsor".into(),
+            },
+            SponsorBlockEntry {
+                segment: [10.0, 5.0],
+                category: "selfpromo".into(),
+            },
+            SponsorBlockEntry {
+                segment: [5.0, 12.5],
+                category: "intro".into(),
+            },
+        ];
+        let kept = filter_sponsorblock_segments(entries);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].start_secs, 5.0);
+        assert_eq!(kept[0].end_secs, 12.5);
     }
 }

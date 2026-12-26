@@ -43,6 +43,7 @@
         class="nav-marker"
         class:active={activeIndex === sec.index}
         onclick={() => onSelectSection(sec.index)}
+        aria-current={activeIndex === sec.index ? "step" : undefined}
         aria-label={`${sec.code} ${sec.navLabel}`}
         title={`${sec.code} · ${sec.navLabel}`}
       >
@@ -67,6 +68,7 @@
           class="theme-swatch"
           class:active={theme === t.id}
           onclick={() => onChangeTheme(t.id)}
+          aria-pressed={theme === t.id}
           aria-label={t.label}
           title={t.label}
         >
@@ -203,7 +205,8 @@
     transition: opacity 140ms ease, transform 140ms ease;
   }
 
-  .nav-marker:hover .marker-tooltip {
+  .nav-marker:hover .marker-tooltip,
+  .nav-marker:focus-visible .marker-tooltip {
     opacity: 1;
     transform: translate(-50%, 0);
   }

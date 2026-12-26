@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowLeft, Info, RefreshCw, ShieldCheck, Trash2 } from "lucide-svelte";
+  import { AlertTriangle, ArrowLeft, Info, RefreshCw, ShieldCheck, Trash2 } from "lucide-svelte";
   import type { TransparencySnapshot } from "@tunify/shared-types";
   import { formatBytes, formatDuration } from "../format";
   import { getTunifyTransport } from "../bridge";
@@ -8,13 +8,14 @@
 
   interface Props {
     snapshot?: TransparencySnapshot;
+    error?: string;
     cacheMaxMb?: number;
     onRefresh: () => void;
     onClearCache: () => Promise<void> | void;
     onBack?: () => void;
   }
 
-  let { snapshot, cacheMaxMb = 1024, onRefresh, onClearCache, onBack }: Props = $props();
+  let { snapshot, error = "", cacheMaxMb = 1024, onRefresh, onClearCache, onBack }: Props = $props();
   const isMobile = isMobileRuntime();
   const isWeb = getTunifyTransport().kind === "web";
 
@@ -230,6 +231,20 @@
           </table>
         </div>
       {/if}
+    </div>
+  {:else if error}
+    <div class="info-box err" role="alert">
+      <span class="info-box-icon" aria-hidden="true">
+        <AlertTriangle size={15} />
+      </span>
+      <div class="info-box-body">
+        <span class="info-box-title">Failed to load signal telemetry</span>
+        <p class="info-box-copy mono">{error}</p>
+      </div>
+      <button type="button" class="pill-btn" onclick={onRefresh}>
+        <RefreshCw size={13} />
+        <span>Retry</span>
+      </button>
     </div>
   {:else}
     <div class="info-box info">
@@ -452,14 +467,17 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .card-cap {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px 10px;
     flex-wrap: wrap;
+    min-width: 0;
   }
 
   .cap-idx {
@@ -476,6 +494,10 @@
     border: 1px solid var(--deck-border-strong);
     color: var(--deck-text);
     background: rgba(255, 255, 255, 0.04);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .pipeline-strip {

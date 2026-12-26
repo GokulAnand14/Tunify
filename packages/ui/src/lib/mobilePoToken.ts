@@ -88,8 +88,43 @@ async function initMobileMinter(proxyBaseUrl: string): Promise<MinterState> {
   const urlWrapped =
     challenge.interpreterUrl?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
 
+const ALLOWED_BG_HOSTS = [
+  "google.com",
+  "gstatic.com",
+  "youtube.com",
+  "ytimg.com",
+  "googlevideo.com",
+];
+
+function isAllowedBotGuardUrl(rawUrl: string): string {
+  const candidate = rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error("Invalid BotGuard interpreter URL");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Rejected non-HTTPS BotGuard URL: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Rejected BotGuard URL containing userinfo");
+  }
+  if (parsed.port && parsed.port !== "443") {
+    throw new Error(`Rejected BotGuard URL on non-standard port: ${parsed.port}`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  const allowed = ALLOWED_BG_HOSTS.some(
+    (suffix) => host === suffix || host.endsWith(`.${suffix}`),
+  );
+  if (!allowed) {
+    throw new Error(`Rejected disallowed BotGuard host: ${host}`);
+  }
+  return parsed.toString();
+}
+
   if (!vmScript && urlWrapped) {
-    const fullUrl = urlWrapped.startsWith("http") ? urlWrapped : `https:${urlWrapped}`;
+    const fullUrl = isAllowedBotGuardUrl(urlWrapped);
     const resp = await withTimeout(proxyFetch(fullUrl), 10_000, "BotGuard VM fetch");
     if (!resp.ok) throw new Error(`BotGuard VM HTTP ${resp.status}`);
     vmScript = await resp.text();

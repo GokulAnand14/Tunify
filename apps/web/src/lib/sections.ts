@@ -72,6 +72,11 @@ export interface CrateModule {
 
 export const WORKSPACE_CRATES: CrateModule[] = [
   {
+    name: "crates/tunify-core",
+    lang: "Rust",
+    role: "Domain models, queue engine, and local SQLite persistence with JSON export/import.",
+  },
+  {
     name: "crates/tunify-yt",
     lang: "Rust",
     role: "Resolves tracks & metadata via rustypipe + SABR/Innertube and SponsorBlock segments.",
@@ -82,9 +87,9 @@ export const WORKSPACE_CRATES: CrateModule[] = [
     role: "Disk audio cache, 127.0.0.1 HTTP range proxy, and symphonia + rodio native engine.",
   },
   {
-    name: "crates/tunify-core",
+    name: "crates/tunify-ai",
     lang: "Rust",
-    role: "Domain models, queue engine, and local SQLite persistence with JSON export/import.",
+    role: "Opt-in NVIDIA NIM assistant for playlist curation and listening insights (off by default).",
   },
   {
     name: "crates/tunify-lyrics",
@@ -92,8 +97,18 @@ export const WORKSPACE_CRATES: CrateModule[] = [
     role: "Time-synced LRC & plain lyrics fetcher backed by LRCLIB and cached locally.",
   },
   {
-    name: "apps/tunify + mobile",
+    name: "crates/tunify-backend",
+    lang: "Rust",
+    role: "Shared command/service layer orchestrating playback, library, search, and updates.",
+  },
+  {
+    name: "crates/tunify-android",
+    lang: "Rust",
+    role: "JNI bridge exposing native Rust audio, caching, and metadata APIs to Android.",
+  },
+  {
+    name: "apps/tunify · mobile · web",
     lang: "Svelte 5",
-    role: "Shared Turntable Stage UI wrapped in Tauri v2 for Windows and Capacitor for Android.",
+    role: "Shared Turntable Stage UI wrapped in Tauri v2 (desktop), Capacitor (Android), and browser PWA (web).",
   },
 ];

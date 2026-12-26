@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v4
 
@@ -29,9 +30,18 @@ jobs:
             VERSION=$(node -p "require('./apps/tunify/src-tauri/tauri.conf.json').version")
             TAG="v${VERSION}"
           fi
+          IS_PRE="false"
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRE="true"
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --title "Tunify ${TAG}" --generate-notes
+            if [ "${IS_PRE}" = "true" ]; then
+              gh release create "${TAG}" --title "Tunify ${TAG}" --generate-notes --prerelease
+            else
+              gh release create "${TAG}" --title "Tunify ${TAG}" --generate-notes
+            fi
           fi
 
   desktop:
@@ -87,7 +97,8 @@ jobs:
           tagName: ${{ needs.prepare-release.outputs.tag }}
           releaseName: "Tunify ${{ needs.prepare-release.outputs.tag }}"
           releaseDraft: false
-          prerelease: false
+          prerelease: ${{ needs.prepare-release.outputs.is_prerelease == 'true' }}
+          includeUpdaterJson: false
 
   android:
     name: Android APK
@@ -137,6 +148,7 @@ jobs:
       - name: Build Rust Android libraries and Capacitor APK
         env:
           TUNIFY_RUST_PROFILE: release
+          IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           TUNIFY_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           TUNIFY_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -150,16 +162,142 @@ jobs:
             echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > app/release.keystore
             export TUNIFY_ANDROID_KEYSTORE_PATH="$(pwd)/app/release.keystore"
             ./gradlew assembleRelease --no-daemon --max-workers=2
-            echo "apk_path=apps/mobile/android/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
-          else
+            APK_REL="apps/mobile/android/app/build/outputs/apk/release/app-release.apk"
+          elif [ "${IS_PRERELEASE}" = "true" ]; then
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is missing; building debug-signed APK for prerelease."
             ./gradlew assembleDebug --no-daemon --max-workers=2
-            echo "apk_path=apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_ENV"
+            APK_REL="apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk"
+          else
+            echo "::error::ANDROID_KEYSTORE_BASE64 is required for stable (non-prerelease) Android builds."
+            exit 1
           fi
+          cd "${GITHUB_WORKSPACE}"
+          test -f "${APK_REL}"
+          APK_DIR="$(dirname "${APK_REL}")"
+          APK_NAME="$(basename "${APK_REL}")"
+          SHA_HEX="$(sha256sum "${APK_REL}" | awk '{print $1}')"
+          echo "${SHA_HEX}  ${APK_NAME}" > "${APK_REL}.sha256"
+          echo "${SHA_HEX}  ${APK_NAME}" > "${APK_DIR}/SHA256SUMS.txt"
+          echo "apk_path=${APK_REL}" >> "$GITHUB_ENV"
+          echo "apk_sha256_path=${APK_REL}.sha256" >> "$GITHUB_ENV"
+          echo "sha256sums_path=${APK_DIR}/SHA256SUMS.txt" >> "$GITHUB_ENV"
 
-      - name: Upload Android APK
+      - name: Archive R8 mapping file
+        if: hashFiles('apps/mobile/android/app/build/outputs/mapping/release/mapping.txt') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-r8-mapping-${{ needs.prepare-release.outputs.tag }}
+          path: apps/mobile/android/app/build/outputs/mapping/release/mapping.txt
+          retention-days: 90
+          if-no-files-found: ignore
+
+      - name: Upload Android APK and checksums
         uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
-          files: ${{ env.apk_path }}
+          files: |
+            ${{ env.apk_path }}
+            ${{ env.apk_sha256_path }}
+            ${{ env.sha256sums_path }}
+
+  publish-updater-manifest:
+    name: Publish Updater Manifest
+    needs: [prepare-release, desktop, android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build deterministic latest.json from release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          mkdir -p sigs
+          gh release download "${TAG}" -R "${GITHUB_REPOSITORY}" -p "*.sig" -D sigs --clobber || true
+          gh release download "${TAG}" -R "${GITHUB_REPOSITORY}" -p "*.sha256" -D sigs --clobber || true
+          gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" --json assets,body,publishedAt > release.json
+          node -e '
+            const crypto = require("crypto");
+            const fs = require("fs");
+            const path = require("path");
+            const { execFileSync } = require("child_process");
+            const rel = JSON.parse(fs.readFileSync("release.json", "utf8"));
+            const tag = process.env.TAG;
+            const version = tag.replace(/^[vV]/, "");
+            const assets = rel.assets || [];
+            const findAsset = (pred) => assets.find((a) => pred(a.name));
+            const readSig = (asset) => {
+              if (!asset) return null;
+              const sigPath = path.join("sigs", asset.name + ".sig");
+              return fs.existsSync(sigPath) ? fs.readFileSync(sigPath, "utf8").trim() : null;
+            };
+            const addPlatform = (platforms, key, matcher) => {
+              const asset = findAsset(matcher);
+              const signature = readSig(asset);
+              if (asset?.url && signature) platforms[key] = { signature, url: asset.url };
+            };
+            const platforms = {};
+            addPlatform(platforms, "linux-x86_64", (n) => n.endsWith(".AppImage"));
+            addPlatform(platforms, "linux-x86_64-appimage", (n) => n.endsWith(".AppImage"));
+            addPlatform(platforms, "linux-x86_64-deb", (n) => n.endsWith(".deb"));
+            addPlatform(platforms, "linux-x86_64-rpm", (n) => n.endsWith(".rpm"));
+            addPlatform(platforms, "darwin-aarch64", (n) => (n.includes("aarch64") || n.includes("arm64")) && n.endsWith(".app.tar.gz"));
+            addPlatform(platforms, "darwin-aarch64-app", (n) => (n.includes("aarch64") || n.includes("arm64")) && n.endsWith(".app.tar.gz"));
+            addPlatform(platforms, "darwin-x86_64", (n) => n.includes("x64") && n.endsWith(".app.tar.gz"));
+            addPlatform(platforms, "darwin-x86_64-app", (n) => n.includes("x64") && n.endsWith(".app.tar.gz"));
+            addPlatform(platforms, "windows-x86_64", (n) => n.endsWith("-setup.exe") || n.endsWith(".msi"));
+            addPlatform(platforms, "windows-x86_64-nsis", (n) => n.endsWith("-setup.exe"));
+            addPlatform(platforms, "windows-x86_64-msi", (n) => n.endsWith(".msi"));
+            if (Object.keys(platforms).length === 0) {
+              console.error("Error: no desktop updater platform signatures matched downloaded assets");
+              process.exit(1);
+            }
+            const apkAssets = assets.filter((a) => typeof a.name === "string" && a.name.toLowerCase().endsWith(".apk") && a.url);
+            const apkAsset =
+              apkAssets.find((a) => a.name.toLowerCase() === "app-release.apk") ||
+              apkAssets.find((a) => a.name.toLowerCase().includes("release")) ||
+              apkAssets.find((a) => a.name.toLowerCase() === "app-debug.apk") ||
+              apkAssets[0];
+            if (apkAsset) {
+              const sidecarPath = path.join("sigs", apkAsset.name + ".sha256");
+              let sha256 = null;
+              if (fs.existsSync(sidecarPath)) {
+                const match = fs.readFileSync(sidecarPath, "utf8").trim().match(/^([0-9a-fA-F]{64})\b/);
+                if (match) sha256 = match[1].toLowerCase();
+              }
+              if (!sha256) {
+                execFileSync("gh", ["release", "download", tag, "-R", process.env.GITHUB_REPOSITORY, "-p", apkAsset.name, "-D", "sigs", "--clobber"], { stdio: "inherit" });
+                const apkFile = path.join("sigs", apkAsset.name);
+                sha256 = crypto.createHash("sha256").update(fs.readFileSync(apkFile)).digest("hex");
+              }
+              const verParts = version.split("-", 2);
+              const core = verParts[0].split(".");
+              const major = /^\d+$/.test(core[0] || "") ? Math.max(0, Math.min(2000, Number(core[0]))) : 1;
+              const minor = /^\d+$/.test(core[1] || "") ? Math.max(0, Math.min(99, Number(core[1]))) : 0;
+              const patch = /^\d+$/.test(core[2] || "") ? Math.max(0, Math.min(99, Number(core[2]))) : 0;
+              let preOffset = 99;
+              if (verParts.length > 1) {
+                const pre = verParts[1].toLowerCase();
+                const m = pre.match(/(\d+)/);
+                const preNum = m ? Number(m[1]) : 0;
+                if (pre.startsWith("alpha")) preOffset = Math.min(49, 20 + preNum);
+                else if (pre.startsWith("beta")) preOffset = Math.min(79, 50 + preNum);
+                else if (pre.startsWith("rc")) preOffset = Math.min(98, 80 + preNum);
+                else preOffset = Math.min(19, preNum);
+              }
+              const versionCode = Math.max(10501, major * 1000000 + minor * 10000 + patch * 100 + preOffset);
+              platforms["android-universal"] = {
+                url: apkAsset.url,
+                sha256,
+                versionCode,
+              };
+            }
+            const manifest = {
+              version,
+              notes: (rel.body || "").trim(),
+              pub_date: rel.publishedAt || new Date().toISOString(),
+              platforms,
+            };
+            fs.writeFileSync("latest.json", JSON.stringify(manifest, null, 2));
+          '
+          gh release upload "${TAG}" -R "${GITHUB_REPOSITORY}" latest.json --clobber

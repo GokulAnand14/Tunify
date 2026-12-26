@@ -33,7 +33,7 @@ $Sysroot = (Join-Path $ToolchainRoot "sysroot") -replace '\\', '/'
 $ClangIncludeDir = (Get-ChildItem (Join-Path $ToolchainRoot "lib\clang") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName)
 $ClangInclude = (Join-Path $ClangIncludeDir "include") -replace '\\', '/'
 
-$Profile = if ($env:TUNIFY_RUST_PROFILE -eq "release") { "release" } else { "debug" }
+$Profile = if ($env:TUNIFY_RUST_PROFILE -eq "debug") { "debug" } else { "release" }
 $TargetDir = Join-Path $RepoRoot "target"
 $JniLibsDir = Join-Path $MobileDir "android\app\src\main\jniLibs"
 
@@ -47,21 +47,21 @@ $AbiMap = @{
     "arm64-v8a" = @{
         RustTarget = "aarch64-linux-android"
         SysrootTriple = "aarch64-linux-android"
-        ClangPrefix = "aarch64-linux-android24"
+        ClangPrefix = "aarch64-linux-android26"
         EnvKey = "AARCH64_LINUX_ANDROID"
         CcKey = "aarch64_linux_android"
     }
     "armeabi-v7a" = @{
         RustTarget = "armv7-linux-androideabi"
         SysrootTriple = "arm-linux-androideabi"
-        ClangPrefix = "armv7a-linux-androideabi24"
+        ClangPrefix = "armv7a-linux-androideabi26"
         EnvKey = "ARMV7_LINUX_ANDROIDEABI"
         CcKey = "armv7_linux_androideabi"
     }
     "x86_64" = @{
         RustTarget = "x86_64-linux-android"
         SysrootTriple = "x86_64-linux-android"
-        ClangPrefix = "x86_64-linux-android24"
+        ClangPrefix = "x86_64-linux-android26"
         EnvKey = "X86_64_LINUX_ANDROID"
         CcKey = "x86_64_linux_android"
     }
@@ -89,7 +89,7 @@ try {
         Set-Item -Path "Env:RANLIB_$($cfg.CcKey)" -Value $RanlibExe
         Set-Item -Path "Env:CARGO_TARGET_$($cfg.EnvKey)_LINKER" -Value $cc
         Set-Item -Path "Env:CARGO_TARGET_$($cfg.EnvKey)_AR" -Value $ArExe
-        Set-Item -Path "Env:BINDGEN_EXTRA_CLANG_ARGS_$($cfg.CcKey)" -Value "--sysroot=$Sysroot -isystem $ClangInclude -isystem $Sysroot/usr/include -isystem $Sysroot/usr/include/$($cfg.SysrootTriple) -D__ANDROID_API__=24"
+        Set-Item -Path "Env:BINDGEN_EXTRA_CLANG_ARGS_$($cfg.CcKey)" -Value "--sysroot=$Sysroot -isystem $ClangInclude -isystem $Sysroot/usr/include -isystem $Sysroot/usr/include/$($cfg.SysrootTriple) -D__ANDROID_API__=26"
 
         Write-Host "Building tunify-android ($Profile) for $abi ($($cfg.RustTarget))..."
         $cargoArgs = @("build", "-p", "tunify-android", "--target", $cfg.RustTarget)

@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0-beta"
+version = "1.5.0-beta"
 edition = "2024"
 license = "GPL-3.0-only"
 authors = ["Tunify Contributors"]
@@ -40,3 +40,11 @@ tunify-yt = { path = "crates/tunify-yt" }
 tunify-audio = { path = "crates/tunify-audio" }
 tunify-ai = { path = "crates/tunify-ai" }
 tunify-lyrics = { path = "crates/tunify-lyrics" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# Keep panic = "unwind" so std::panic::catch_unwind at JNI boundaries in tunify-android
+# and workspace tests continue to function safely.

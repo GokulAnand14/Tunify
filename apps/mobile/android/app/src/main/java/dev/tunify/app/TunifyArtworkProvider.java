@@ -17,18 +17,52 @@ import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class TunifyArtworkProvider extends ContentProvider {
     private static final String TAG = "TunifyArtwork";
     public static final String AUTHORITY = "dev.tunify.app.artwork";
     private static final int MAX_DISK_CACHE_FILES = 240;
-    private static final ConcurrentHashMap<String, Object> KEY_LOCKS = new ConcurrentHashMap<>();
+    private static final int MAX_REDIRECTS = 3;
+    private static final int MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+    private static final String[] ALLOWED_HOST_SUFFIXES = new String[] {
+        "ytimg.com",
+        "ggpht.com",
+        "googleusercontent.com",
+        "youtube.com",
+        "scdn.co",
+        "spotifycdn.com",
+    };
+    private static final ConcurrentHashMap<String, RefCountedLock> KEY_LOCKS = new ConcurrentHashMap<>();
+
+    private static final class RefCountedLock {
+        int refCount = 0;
+    }
+
+    private static RefCountedLock acquireLock(String key) {
+        return KEY_LOCKS.compute(key, (k, existing) -> {
+            RefCountedLock lock = existing != null ? existing : new RefCountedLock();
+            lock.refCount++;
+            return lock;
+        });
+    }
+
+    private static void releaseLock(String key, RefCountedLock lock) {
+        KEY_LOCKS.computeIfPresent(key, (k, existing) -> {
+            if (existing == lock && --existing.refCount <= 0) {
+                return null;
+            }
+            return existing;
+        });
+    }
 
     public static Uri buildVinylUri(@Nullable String id, @Nullable String upstreamUrl, @Nullable String title) {
         return buildUri("vinyl", id, upstreamUrl, title);
@@ -93,9 +127,9 @@ public final class TunifyArtworkProvider extends ContentProvider {
 
         File target = new File(dir, cacheKey + ".png");
         if (!target.exists() || target.length() == 0L) {
-            Object lock = KEY_LOCKS.computeIfAbsent(cacheKey, k -> new Object());
-            synchronized (lock) {
-                try {
+            RefCountedLock lock = acquireLock(cacheKey);
+            try {
+                synchronized (lock) {
                     if (!target.exists() || target.length() == 0L) {
                         Bitmap upstream = fetchUpstreamBitmap(url);
                         Bitmap rendered = "sleeve".equals(style)
@@ -108,9 +142,9 @@ public final class TunifyArtworkProvider extends ContentProvider {
                         rendered.recycle();
                         pruneIfNeeded(dir);
                     }
-                } finally {
-                    KEY_LOCKS.remove(cacheKey, lock);
                 }
+            } finally {
+                releaseLock(cacheKey, lock);
             }
         }
 
@@ -159,61 +193,143 @@ public final class TunifyArtworkProvider extends ContentProvider {
         return 0;
     }
 
+    private static boolean isAllowedArtworkUrl(@Nullable String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            URI uri = new URI(rawUrl.trim());
+            if (!"https".equalsIgnoreCase(uri.getScheme())) {
+                return false;
+            }
+            if (uri.getRawUserInfo() != null && !uri.getRawUserInfo().isEmpty()) {
+                return false;
+            }
+            int port = uri.getPort();
+            if (port != -1 && port != 443) {
+                return false;
+            }
+            String host = uri.getHost();
+            if (host == null || host.isEmpty()) {
+                return false;
+            }
+            String lower = host.toLowerCase(Locale.ROOT);
+            if ("localhost".equals(lower) || lower.endsWith(".localhost")) {
+                return false;
+            }
+            boolean hostAllowed = false;
+            for (String suffix : ALLOWED_HOST_SUFFIXES) {
+                if (lower.equals(suffix) || lower.endsWith("." + suffix)) {
+                    hostAllowed = true;
+                    break;
+                }
+            }
+            if (!hostAllowed) {
+                return false;
+            }
+            InetAddress[] addresses = InetAddress.getAllByName(lower);
+            if (addresses.length == 0) {
+                return false;
+            }
+            for (InetAddress addr : addresses) {
+                if (
+                    addr.isAnyLocalAddress()
+                        || addr.isLoopbackAddress()
+                        || addr.isLinkLocalAddress()
+                        || addr.isSiteLocalAddress()
+                        || addr.isMulticastAddress()
+                ) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     @Nullable
     private static Bitmap fetchUpstreamBitmap(@Nullable String rawUrl) {
-        if (rawUrl == null || rawUrl.isEmpty()) {
+        if (!isAllowedArtworkUrl(rawUrl)) {
             return null;
         }
-        if (!rawUrl.startsWith("https://") && !rawUrl.startsWith("http://")) {
-            return null;
-        }
-        HttpURLConnection conn = null;
-        try {
-            URL url = new URL(rawUrl);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setInstanceFollowRedirects(true);
-            conn.setConnectTimeout(3500);
-            conn.setReadTimeout(5000);
-            conn.setRequestProperty(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-            );
-            int status = conn.getResponseCode();
-            if (status < 200 || status >= 300) {
-                return null;
-            }
-            try (InputStream is = conn.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
-                byte[] buf = new byte[8192];
-                int n;
-                int total = 0;
-                while ((n = is.read(buf)) != -1) {
-                    total += n;
-                    if (total > 4 * 1024 * 1024) {
+        String currentUrl = rawUrl.trim();
+        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            HttpURLConnection conn = null;
+            try {
+                if (!isAllowedArtworkUrl(currentUrl)) {
+                    Log.w(TAG, "Blocked disallowed artwork URL/redirect");
+                    return null;
+                }
+                URL url = new URL(currentUrl);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(3500);
+                conn.setReadTimeout(5000);
+                conn.setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                );
+                int status = conn.getResponseCode();
+                if (status >= 300 && status < 400) {
+                    String location = conn.getHeaderField("Location");
+                    if (location == null || location.isEmpty()) {
                         return null;
                     }
-                    bos.write(buf, 0, n);
+                    currentUrl = new URL(url, location).toString();
+                    continue;
                 }
-                byte[] bytes = bos.toByteArray();
-                BitmapFactory.Options bounds = new BitmapFactory.Options();
-                bounds.inJustDecodeBounds = true;
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
-                int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
-                int sample = 1;
-                while (maxDim / sample > 640) {
-                    sample *= 2;
+                if (status < 200 || status >= 300) {
+                    return null;
                 }
-                BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
-                decodeOpts.inSampleSize = sample;
-                return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, decodeOpts);
-            }
-        } catch (Throwable err) {
-            Log.w(TAG, "Artwork fetch fallback for " + rawUrl + ": " + err.getMessage());
-            return null;
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
+                long contentLength = conn.getContentLengthLong();
+                if (contentLength > MAX_IMAGE_BYTES) {
+                    return null;
+                }
+                String contentType = conn.getContentType();
+                if (contentType == null || !contentType.trim().toLowerCase(Locale.ROOT).startsWith("image/")) {
+                    return null;
+                }
+                try (InputStream is = conn.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    int total = 0;
+                    while ((n = is.read(buf)) != -1) {
+                        total += n;
+                        if (total > MAX_IMAGE_BYTES) {
+                            return null;
+                        }
+                        bos.write(buf, 0, n);
+                    }
+                    byte[] bytes = bos.toByteArray();
+                    if (bytes.length == 0) {
+                        return null;
+                    }
+                    BitmapFactory.Options bounds = new BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                        return null;
+                    }
+                    int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
+                    int sample = 1;
+                    while (maxDim / sample > 640) {
+                        sample *= 2;
+                    }
+                    BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+                    decodeOpts.inSampleSize = sample;
+                    return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, decodeOpts);
+                }
+            } catch (Throwable err) {
+                Log.w(TAG, "Artwork fetch fallback for " + currentUrl + ": " + err.getMessage());
+                return null;
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
             }
         }
+        return null;
     }
 
     private static void writePngAtomically(File dir, File target, Bitmap bitmap) {

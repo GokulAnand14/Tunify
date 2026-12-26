@@ -11,24 +11,65 @@ import type {
   TransparencySnapshot,
   UpdateInfo,
 } from "@tunify/shared-types";
-import type { TunifyTransport } from "../bridge";
+import { isSafeExternalUrl, type TunifyTransport } from "../bridge";
+import { u8ToBase64 } from "../format";
 import { mintMobilePoToken } from "../mobilePoToken";
 import { WebAiClient } from "./webAi";
 import { WebAudioPlayer } from "./webAudio";
-import { DEFAULT_WEB_SETTINGS, WebDatabase } from "./webDb";
+import { DEFAULT_WEB_SETTINGS, WebDatabase, defaultUpdateChannel } from "./webDb";
 import { WebQueueManager } from "./webQueue";
 import { WebYouTubeClient } from "./webYt";
 import { WebYtIframePlayer } from "./webYtIframe";
 
-const WEB_APP_VERSION = "1.0.0-beta";
+const WEB_APP_VERSION = "1.5.0-beta";
+const SABR_COOLDOWN_MS = 5 * 60 * 1000;
 
-function u8ToBase64(u8: Uint8Array): string {
-  let bin = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < u8.length; i += chunk) {
-    bin += String.fromCharCode(...u8.subarray(i, i + chunk));
+interface PendingWebUpdate {
+  newVersion: string | null;
+  apply: () => Promise<void>;
+}
+
+let pendingWebUpdate: PendingWebUpdate | null = null;
+const webUpdateListeners = new Set<(info: PendingWebUpdate | null) => void>();
+
+export function notifyWebUpdateAvailable(
+  newVersion: string | null,
+  applyFn: () => Promise<void>,
+): void {
+  pendingWebUpdate = { newVersion, apply: applyFn };
+  for (const cb of webUpdateListeners) {
+    cb(pendingWebUpdate);
   }
-  return btoa(bin);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("tunify:web-update"));
+  }
+}
+
+export function clearWebUpdateAvailable(): void {
+  pendingWebUpdate = null;
+  for (const cb of webUpdateListeners) {
+    cb(null);
+  }
+}
+
+export function registerWebUpdateNotifier(
+  cb: (info: PendingWebUpdate | null) => void,
+): () => void {
+  webUpdateListeners.add(cb);
+  if (pendingWebUpdate) cb(pendingWebUpdate);
+  return () => {
+    webUpdateListeners.delete(cb);
+  };
+}
+
+export function setPendingWebUpdate(
+  update: PendingWebUpdate | null,
+): void {
+  if (update) {
+    notifyWebUpdateAvailable(update.newVersion, update.apply);
+  } else {
+    clearWebUpdateAvailable();
+  }
 }
 
 export function createWebTransport(): TunifyTransport {
@@ -40,7 +81,10 @@ export function createWebTransport(): TunifyTransport {
   const listeners = new Map<string, Set<(payload: unknown) => void>>();
   const ephemeralAudio = new Map<string, { ext: string; mime: string; blob: Blob }>();
 
-  let settingsCache: AppSettings = { ...DEFAULT_WEB_SETTINGS };
+  let settingsCache: AppSettings = {
+    ...DEFAULT_WEB_SETTINGS,
+    update_channel: defaultUpdateChannel(WEB_APP_VERSION),
+  };
   let sponsorSkippedCount = 0;
   let pendingResumeSeek: { trackId: string; positionSecs: number } | null = null;
   let activeSponsorSegments: SponsorSegment[] = [];
@@ -49,7 +93,7 @@ export function createWebTransport(): TunifyTransport {
   let lastSessionSaveAt = 0;
   let pendingRecordPlay: Promise<void> | null = null;
   let isIframeActive = false;
-  let sabrBlockedOnHost = false;
+  let sabrBlockedUntil = 0;
 
   let playback: PlaybackState = {
     status: "stopped",
@@ -138,6 +182,22 @@ export function createWebTransport(): TunifyTransport {
     onAudioLevel(lvl: AudioLevel) {
       if (!isIframeActive) emit("tunify://audio-level", lvl);
     },
+    onPlaying() {
+      if (isIframeActive) return;
+      if (playback.current_track && playback.status !== "playing") {
+        playback.status = "playing";
+        playback.error = undefined;
+        emitPlayback();
+      }
+    },
+    onPaused() {
+      if (isIframeActive) return;
+      if (playback.status === "playing") {
+        playback.status = "paused";
+        void persistSession();
+        emitPlayback();
+      }
+    },
     onEnded() {
       if (!isIframeActive) void advanceQueue(false);
     },
@@ -196,7 +256,7 @@ export function createWebTransport(): TunifyTransport {
   });
 
   const initPromise = (async () => {
-    settingsCache = await db.loadSettings();
+    settingsCache = await db.loadSettings(WEB_APP_VERSION);
     const sess = await db.loadPlaybackSession();
     if (sess && sess.queue.length > 0) {
       queue.restore(sess.queue, sess.queue_index, sess.shuffle, sess.repeat);
@@ -325,7 +385,7 @@ export function createWebTransport(): TunifyTransport {
   }
 
   async function playTrackInternal(track: Track): Promise<PlaybackDispatch> {
-    settingsCache = await db.loadSettings();
+    settingsCache = await db.loadSettings(WEB_APP_VERSION);
     activeMseVideoId = null;
     isIframeActive = false;
     ephemeralAudio.clear();
@@ -360,7 +420,7 @@ export function createWebTransport(): TunifyTransport {
     audio.syncMediaMetadata(track);
     emitPlayback();
 
-    if (sabrBlockedOnHost) {
+    if (sabrBlockedUntil > Date.now()) {
       const snap = await startIframeFallback(track);
       return {
         state: snap ?? snapshotPlayback(),
@@ -368,6 +428,9 @@ export function createWebTransport(): TunifyTransport {
         proxy_base_url: "/api",
         quality: settingsCache.preferred_audio_quality,
       };
+    }
+    if (sabrBlockedUntil > 0 && Date.now() >= sabrBlockedUntil) {
+      sabrBlockedUntil = 0;
     }
 
     return {
@@ -515,27 +578,133 @@ export function createWebTransport(): TunifyTransport {
         }
         return db.getPlaylistDetail(created.id);
       }
-      case "import_spotify_playlist": {
-        const imported = await yt.importSpotifyPlaylist(String(args.urlOrId ?? ""));
+      case "import_spotify_playlist":
+      case "import_spotify_csv":
+      case "sync_spotify_playlist": {
+        const onProgress = (progress: unknown) =>
+          emit("tunify://spotify-import-progress", progress);
+        const buildResult = (
+          detail: Awaited<ReturnType<typeof db.getPlaylistDetail>>,
+          imported: Awaited<ReturnType<typeof yt.importSpotifyPlaylist>>,
+        ) => {
+          const posById = new Map<string, number>();
+          detail.tracks.forEach((t, idx) => posById.set(t.id, idx));
+          const seenPos = new Set<number>();
+          let lowConfidenceCount = 0;
+          const matches = imported.matchedItems
+            .map((item) => {
+              const position = posById.get(item.track.id);
+              if (position === undefined || seenPos.has(position)) return null;
+              seenPos.add(position);
+              if (item.confidence === "low") lowConfidenceCount += 1;
+              return {
+                position,
+                source_title: item.source.title,
+                source_artists: item.source.artists,
+                source_duration_secs: item.source.durationSecs,
+                matched_track: item.track,
+                score: item.score,
+                confidence: item.confidence,
+                alternatives: item.alternatives,
+              };
+            })
+            .filter((x): x is NonNullable<typeof x> => x !== null)
+            .sort((a, b) => a.position - b.position);
+          const result = {
+            detail,
+            source_total: imported.sourceTotal,
+            matched_count: detail.tracks.length,
+            skipped_tracks: imported.skippedTracks,
+            truncated_at_limit: imported.truncatedAtLimit,
+            entity_kind: imported.kind,
+            matches,
+            low_confidence_count: lowConfidenceCount,
+            skipped_items: imported.skippedItems,
+          };
+          onProgress({
+            phase: "done",
+            completed: result.source_total,
+            total: result.source_total,
+            playlist_name: detail.playlist.name,
+          });
+          return result;
+        };
+
+        const descForKind = (kind: string) =>
+          kind === "album"
+            ? "Imported Spotify album (matched via YouTube Music)"
+            : kind === "artist"
+              ? "Imported Spotify artist top tracks (matched via YouTube Music)"
+              : kind === "track"
+                ? "Imported Spotify track (matched via YouTube Music)"
+                : kind === "csv"
+                  ? "Imported from Spotify CSV (matched via YouTube Music)"
+                  : "Imported from Spotify (matched via YouTube Music)";
+
+        if (command === "sync_spotify_playlist") {
+          const playlistId = String(args.playlistId ?? "");
+          const existing = await db.getPlaylistDetail(playlistId);
+          const sk = existing.playlist.source_kind;
+          const sid = existing.playlist.source_id;
+          const entityKind =
+            sk === "spotify_playlist"
+              ? "playlist"
+              : sk === "spotify_album"
+                ? "album"
+                : sk === "spotify_artist"
+                  ? "artist"
+                  : null;
+          if (!entityKind || !sid) {
+            throw new Error("This playlist is not linked to a re-syncable Spotify source.");
+          }
+          const imported = await yt.importSpotifyTarget(entityKind, sid, onProgress);
+          const syncedAt = Math.floor(Date.now() / 1000);
+          await db.replacePlaylistTracks(playlistId, imported.tracks, syncedAt);
+          const detail = await db.getPlaylistDetail(playlistId);
+          return buildResult(detail, imported);
+        }
+
+        const imported =
+          command === "import_spotify_csv"
+            ? await yt.importSpotifyCsv(
+                String(args.csvContent ?? ""),
+                args.playlistName as string | undefined,
+                onProgress,
+              )
+            : await yt.importSpotifyPlaylist(String(args.urlOrId ?? ""), onProgress);
+
         const created = await db.createPlaylist(
           String(args.playlistName ?? "").trim() || imported.name,
-          "Imported from Spotify (matched via YouTube Music)",
+          descForKind(imported.kind),
         );
-        for (const t of imported.tracks) {
-          await db.addTrackToPlaylist(created.id, t);
+        const syncedAt = Math.floor(Date.now() / 1000);
+        if (
+          imported.sourceId &&
+          (imported.kind === "playlist" ||
+            imported.kind === "album" ||
+            imported.kind === "artist")
+        ) {
+          await db.setPlaylistSource(
+            created.id,
+            `spotify_${imported.kind}`,
+            imported.sourceId,
+            syncedAt,
+          );
         }
+        await db.replacePlaylistTracks(
+          created.id,
+          imported.tracks,
+          imported.sourceId ? syncedAt : undefined,
+        );
         const detail = await db.getPlaylistDetail(created.id);
-        return {
-          detail,
-          source_total: imported.sourceTotal,
-          matched_count: detail.tracks.length,
-          skipped_tracks: imported.skippedTracks,
-          truncated_at_limit: imported.truncatedAtLimit,
-        };
+        return buildResult(detail, imported);
       }
 
       case "play_track": {
         pendingResumeSeek = null;
+        if (sabrBlockedUntil > 0 && Date.now() >= sabrBlockedUntil) {
+          sabrBlockedUntil = 0;
+        }
         const track = args.track as Track;
         const queueTracks = args.queue as Track[] | undefined;
         const startIndex = (args.startIndex as number | undefined) ?? 0;
@@ -649,9 +818,44 @@ export function createWebTransport(): TunifyTransport {
         return snapshotPlayback();
       }
       case "remove_from_queue": {
-        queue.removeAt(Number(args.index ?? -1));
+        const removeIdx = Number(args.index ?? -1);
+        const curIdx = queue.currentIndex();
+        const removingCurrent = curIdx !== undefined && removeIdx === curIdx;
+        queue.removeAt(removeIdx);
         playback.queue = queue.tracks();
         playback.queue_index = queue.currentIndex();
+        if (removingCurrent) {
+          activeMseVideoId = null;
+          isIframeActive = false;
+          pendingResumeSeek = null;
+          ytIframe.stop();
+          audio.stop();
+          const nextCurrent = queue.currentTrack();
+          if (nextCurrent) {
+            playback.current_track = nextCurrent;
+            playback.position_secs = 0;
+            playback.duration_secs = nextCurrent.duration_secs;
+            playback.stream_info = undefined;
+            if (playback.status === "playing" || playback.status === "loading") {
+              const dispatch = await playTrackInternal(nextCurrent);
+              if (dispatch.needs_sabr) {
+                emit("tunify://sabr-required", {
+                  track: nextCurrent,
+                  proxy_base_url: dispatch.proxy_base_url,
+                  quality: dispatch.quality,
+                });
+              }
+              return dispatch.state;
+            }
+          } else {
+            playback.status = "stopped";
+            playback.current_track = undefined;
+            playback.stream_info = undefined;
+            playback.position_secs = 0;
+            playback.duration_secs = 0;
+            playback.error = undefined;
+          }
+        }
         await persistSession();
         emitPlayback();
         return snapshotPlayback();
@@ -723,6 +927,15 @@ export function createWebTransport(): TunifyTransport {
           String(args.playlistId ?? ""),
           Number(args.position ?? -1),
         );
+      case "replace_playlist_track": {
+        const playlistId = String(args.playlistId ?? "");
+        await db.replacePlaylistTrackAt(
+          playlistId,
+          Number(args.position ?? -1),
+          args.track as Track,
+        );
+        return db.getPlaylistDetail(playlistId);
+      }
 
       case "export_library_json":
         return db.exportLibraryJson();
@@ -741,13 +954,15 @@ export function createWebTransport(): TunifyTransport {
       }
 
       case "get_settings":
-        settingsCache = await db.loadSettings();
+        settingsCache = await db.loadSettings(WEB_APP_VERSION);
+        audio.setEq(settingsCache.eq);
         return settingsCache;
       case "update_settings": {
         settingsCache = await db.saveSettings(
           args.settings as AppSettings,
           args.nvidiaApiKey as string | undefined,
         );
+        audio.setEq(settingsCache.eq);
         return settingsCache;
       }
       case "clear_nvidia_api_key":
@@ -788,6 +1003,7 @@ export function createWebTransport(): TunifyTransport {
         queue.clear();
         ai.clearLogs();
         settingsCache = await db.factoryReset();
+        audio.setEq(settingsCache.eq);
         playback = {
           status: "stopped",
           position_secs: 0,
@@ -870,15 +1086,25 @@ export function createWebTransport(): TunifyTransport {
       case "get_app_version":
         return WEB_APP_VERSION;
       case "check_for_update": {
+        const channel = settingsCache.update_channel ?? defaultUpdateChannel(WEB_APP_VERSION);
+        const hasPending = Boolean(pendingWebUpdate);
+        const latestVer = pendingWebUpdate?.newVersion?.trim() || WEB_APP_VERSION;
         const info: UpdateInfo = {
           current_version: WEB_APP_VERSION,
-          latest_version: WEB_APP_VERSION,
-          update_available: false,
-          release_name: "Tunify Web v1.0.0 (Beta)",
-          release_notes: "",
+          latest_version: hasPending ? latestVer : WEB_APP_VERSION,
+          update_available: hasPending,
+          release_name: hasPending
+            ? `Tunify Web v${latestVer} ready`
+            : `Tunify Web v${WEB_APP_VERSION}`,
+          release_notes: hasPending
+            ? "A new version of Tunify Web has been downloaded by the Service Worker. Reload to activate."
+            : "",
           release_url: "https://github.com/GokulAnand14/Tunify/releases",
           download_url: "https://github.com/GokulAnand14/Tunify/releases",
           platform: "web",
+          is_prerelease: latestVer.includes("-"),
+          channel,
+          can_auto_install: hasPending,
         };
         return info;
       }
@@ -906,7 +1132,18 @@ export function createWebTransport(): TunifyTransport {
       };
     },
     async openExternalUrl(url: string): Promise<void> {
+      if (!isSafeExternalUrl(url)) {
+        throw new Error(`Blocked unsafe external URL: ${url}`);
+      }
       window.open(url, "_blank", "noopener,noreferrer");
+    },
+    async applyWebUpdate(): Promise<void> {
+      if (!pendingWebUpdate) {
+        throw new Error("No web update is waiting to install.");
+      }
+      const fn = pendingWebUpdate.apply;
+      pendingWebUpdate = null;
+      await fn();
     },
     async isAudioCached(videoId: string): Promise<boolean> {
       if (ephemeralAudio.has(videoId)) return true;
@@ -963,7 +1200,7 @@ export function createWebTransport(): TunifyTransport {
           .catch(() => {});
       }
 
-      playback.status = "playing";
+      playback.status = "loading";
       playback.position_secs = resumePos ?? 0;
       playback.duration_secs = curTrack.duration_secs;
       playback.error = undefined;
@@ -1007,7 +1244,7 @@ export function createWebTransport(): TunifyTransport {
       audio.abortMseStream();
     },
     async fallbackPlayTrack(track: Track): Promise<PlaybackState | null> {
-      sabrBlockedOnHost = true;
+      sabrBlockedUntil = Date.now() + SABR_COOLDOWN_MS;
       return startIframeFallback(track);
     },
   };

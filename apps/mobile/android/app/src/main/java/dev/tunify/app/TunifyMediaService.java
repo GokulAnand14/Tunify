@@ -1,12 +1,15 @@
 package dev.tunify.app;
 
+import android.Manifest;
 import android.app.PendingIntent;
 import android.content.ContentResolver;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -17,6 +20,7 @@ import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
@@ -33,10 +37,14 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONArray;
@@ -44,6 +52,19 @@ import org.json.JSONObject;
 
 public class TunifyMediaService extends MediaLibraryService {
     private static final String TAG = "TunifyMedia";
+
+    private static final int MAX_SEARCH_CACHE_ENTRIES = 64;
+    private static final Set<String> TRUSTED_CONTROLLER_PACKAGES = Collections.unmodifiableSet(
+        new HashSet<>(
+            Arrays.asList(
+                "com.google.android.projection.gearhead",
+                "com.android.systemui",
+                "com.google.android.googlequicksearchbox",
+                "com.android.bluetooth",
+                "com.google.android.wearable.app"
+            )
+        )
+    );
 
     private static final String ROOT_ID = "tunify_root";
     private static final String TAB_HOME = "tab:home";
@@ -60,26 +81,35 @@ public class TunifyMediaService extends MediaLibraryService {
     private ExoPlayer player;
     private MediaLibrarySession mediaSession;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final ExecutorService bgExecutor = Executors.newCachedThreadPool();
-    private final ConcurrentHashMap<String, List<MediaItem>> searchCache = new ConcurrentHashMap<>();
+    private final ExecutorService bgExecutor = Executors.newFixedThreadPool(4);
+    private final Map<String, List<MediaItem>> searchCache = Collections.synchronizedMap(
+        new LinkedHashMap<String, List<MediaItem>>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, List<MediaItem>> eldest) {
+                return size() > MAX_SEARCH_CACHE_ENTRIES;
+            }
+        }
+    );
 
-    private String currentUrl = null;
+    private volatile String currentUrl = null;
+    private volatile String pendingLoadUrl = null;
     private String metaTrackId = "";
     private String metaTitle = "Tunify";
     private String metaArtist = "";
     private String metaAlbum = "Tunify";
     private String metaArtworkUrl = null;
-    private boolean metaIsLiked = false;
-    private boolean metaShuffle = false;
-    private String metaRepeat = "off";
-    private int metaQueueSize = 0;
+    private volatile boolean metaIsLiked = false;
+    private volatile boolean metaShuffle = false;
+    private volatile String metaRepeat = "off";
+    private volatile int metaQueueSize = 0;
     private boolean metadataDirty = false;
     private boolean tickerRunning = false;
 
     private final Runnable syncTicker = new Runnable() {
         @Override
         public void run() {
-            if (player == null || !tickerRunning) {
+            if (player == null || !tickerRunning || !player.isPlaying()) {
+                stopTicker();
                 return;
             }
             pushSync();
@@ -110,6 +140,7 @@ public class TunifyMediaService extends MediaLibraryService {
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(10_000)
             .setReadTimeoutMs(15_000);
+        DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(this, httpFactory);
 
         AudioAttributes attrs = new AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -117,7 +148,7 @@ public class TunifyMediaService extends MediaLibraryService {
             .build();
 
         player = new ExoPlayer.Builder(this)
-            .setMediaSourceFactory(new DefaultMediaSourceFactory(httpFactory))
+            .setMediaSourceFactory(new DefaultMediaSourceFactory(dataSourceFactory))
             .setAudioAttributes(attrs, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -133,9 +164,12 @@ public class TunifyMediaService extends MediaLibraryService {
                 } else if (playbackState == Player.STATE_READY) {
                     if (metadataDirty && currentUrl != null && player.getMediaItemCount() > 0) {
                         metadataDirty = false;
-                        player.replaceMediaItem(0, buildActiveMediaItem(currentUrl));
+                        String existingMediaId = player.getMediaItemAt(0).mediaId;
+                        player.replaceMediaItem(0, buildActiveMediaItem(currentUrl, existingMediaId));
                     }
                     pushSync();
+                } else if (playbackState == Player.STATE_IDLE) {
+                    stopTicker();
                 }
             }
 
@@ -153,6 +187,9 @@ public class TunifyMediaService extends MediaLibraryService {
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
                 stopTicker();
+                currentUrl = null;
+                pendingLoadUrl = null;
+                metadataDirty = false;
                 Log.e(TAG, "onPlayerError code=" + error.errorCode + " msg=" + error.getMessage(), error);
                 String msg = error.getMessage();
                 TunifyNative.nativePlaybackError(msg != null ? msg : "Audio playback failed");
@@ -204,17 +241,13 @@ public class TunifyMediaService extends MediaLibraryService {
 
             @Override
             public void play() {
-                if (currentUrl == null) {
-                    TunifyNative.nativeMediaAction("play");
-                    return;
-                }
-                super.play();
+                // Delegate exclusively to Rust so we avoid a double feedback loop and
+                // never replay a STATE_ENDED item before Rust emits the next directive.
                 TunifyNative.nativeMediaAction("play");
             }
 
             @Override
             public void pause() {
-                super.pause();
                 TunifyNative.nativeMediaAction("pause");
             }
 
@@ -240,7 +273,11 @@ public class TunifyMediaService extends MediaLibraryService {
 
             @Override
             public void seekTo(long positionMs) {
-                super.seekTo(positionMs);
+                TunifyNative.nativeSeekTo(Math.max(0.0, positionMs / 1000.0));
+            }
+
+            @Override
+            public void seekTo(int mediaItemIndex, long positionMs) {
                 TunifyNative.nativeSeekTo(Math.max(0.0, positionMs / 1000.0));
             }
 
@@ -317,7 +354,27 @@ public class TunifyMediaService extends MediaLibraryService {
             return true;
         }
         String uriStr = first.localConfiguration.uri.toString();
-        return uriStr.equals(currentUrl);
+        return uriStr.equals(currentUrl) || uriStr.equals(pendingLoadUrl);
+    }
+
+    private boolean isTrustedController(@NonNull MediaSession.ControllerInfo controller) {
+        int uid = controller.getUid();
+        if (uid == Process.myUid() || (uid >= 0 && uid < Process.FIRST_APPLICATION_UID)) {
+            return true;
+        }
+        String pkg = controller.getPackageName();
+        if (getPackageName().equals(pkg) || TRUSTED_CONTROLLER_PACKAGES.contains(pkg)) {
+            return true;
+        }
+        if (
+            mediaSession != null
+                && (mediaSession.isMediaNotificationController(controller)
+                    || mediaSession.isAutomotiveController(controller)
+                    || mediaSession.isAutoCompanionController(controller))
+        ) {
+            return true;
+        }
+        return controller.isTrusted();
     }
 
     @Nullable
@@ -407,14 +464,22 @@ public class TunifyMediaService extends MediaLibraryService {
                 case "load": {
                     String url = obj.optString("url", "");
                     if (url.isEmpty()) return;
-                    currentUrl = url;
-                    metadataDirty = false;
                     if (obj.has("volume")) {
                         float vol = (float) obj.optDouble("volume", 0.85);
                         player.setVolume(Math.max(0f, Math.min(1f, vol)));
                     }
-                    player.setMediaItem(buildActiveMediaItem(url));
-                    player.prepare();
+                    boolean alreadyLoadedActive =
+                        url.equals(currentUrl)
+                            && player.getMediaItemCount() > 0
+                            && player.getPlaybackState() != Player.STATE_IDLE
+                            && player.getPlaybackState() != Player.STATE_ENDED;
+                    currentUrl = url;
+                    pendingLoadUrl = url;
+                    if (!alreadyLoadedActive) {
+                        metadataDirty = false;
+                        player.setMediaItem(buildActiveMediaItem(url, null));
+                        player.prepare();
+                    }
                     player.play();
                     break;
                 }
@@ -427,6 +492,7 @@ public class TunifyMediaService extends MediaLibraryService {
                 case "stop":
                     stopTicker();
                     currentUrl = null;
+                    pendingLoadUrl = null;
                     metadataDirty = false;
                     player.stop();
                     player.clearMediaItems();
@@ -499,7 +565,8 @@ public class TunifyMediaService extends MediaLibraryService {
             if (itemChanged && player != null && currentUrl != null && player.getMediaItemCount() > 0) {
                 if (player.getPlaybackState() == Player.STATE_READY) {
                     metadataDirty = false;
-                    player.replaceMediaItem(0, buildActiveMediaItem(currentUrl));
+                    String existingMediaId = player.getMediaItemAt(0).mediaId;
+                    player.replaceMediaItem(0, buildActiveMediaItem(currentUrl, existingMediaId));
                 } else {
                     metadataDirty = true;
                 }
@@ -509,7 +576,7 @@ public class TunifyMediaService extends MediaLibraryService {
         }
     }
 
-    private MediaItem buildActiveMediaItem(String url) {
+    private MediaItem buildActiveMediaItem(String url, @Nullable String preserveMediaId) {
         Uri vinylUri = TunifyArtworkProvider.buildVinylUri(metaTrackId, metaArtworkUrl, metaTitle);
         MediaMetadata.Builder meta = new MediaMetadata.Builder()
             .setTitle(metaTitle)
@@ -518,8 +585,11 @@ public class TunifyMediaService extends MediaLibraryService {
             .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
             .setArtworkUri(vinylUri);
 
+        String resolvedMediaId = (preserveMediaId != null && !preserveMediaId.isEmpty())
+            ? preserveMediaId
+            : (!metaTrackId.isEmpty() ? metaTrackId : url);
         return new MediaItem.Builder()
-            .setMediaId(!metaTrackId.isEmpty() ? metaTrackId : url)
+            .setMediaId(resolvedMediaId)
             .setUri(Uri.parse(url))
             .setMediaMetadata(meta.build())
             .build();
@@ -807,6 +877,10 @@ public class TunifyMediaService extends MediaLibraryService {
             @NonNull MediaSession session,
             @NonNull MediaSession.ControllerInfo controller
         ) {
+            if (!isTrustedController(controller)) {
+                Log.w(TAG, "Rejected untrusted MediaSession controller: " + controller.getPackageName() + " uid=" + controller.getUid());
+                return MediaSession.ConnectionResult.reject();
+            }
             SessionCommands sessionCommands =
                 MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
                     .buildUpon()
@@ -992,9 +1066,9 @@ public class TunifyMediaService extends MediaLibraryService {
                         null
                     );
                 }
-                String rawId = mediaId.contains(":")
-                    ? mediaId.substring(mediaId.lastIndexOf(':') + 1)
-                    : mediaId;
+                int lastColon = mediaId.lastIndexOf(':');
+                String prefix = lastColon >= 0 ? mediaId.substring(0, lastColon + 1) : "";
+                String rawId = lastColon >= 0 ? mediaId.substring(lastColon + 1) : mediaId;
                 JSONObject snap = new JSONObject(TunifyNative.nativeGetLibrarySnapshotJson());
                 JSONArray[] pools = new JSONArray[] {
                     snap.optJSONArray("queue"),
@@ -1007,7 +1081,7 @@ public class TunifyMediaService extends MediaLibraryService {
                         JSONObject t = pool.optJSONObject(i);
                         if (t != null && rawId.equals(t.optString("id"))) {
                             return LibraryResult.ofItem(
-                                trackJsonToMediaItem("track:liked:", t, null, false),
+                                trackJsonToMediaItem(prefix, t, null, false),
                                 null
                             );
                         }
@@ -1148,6 +1222,9 @@ public class TunifyMediaService extends MediaLibraryService {
             JSONObject res = new JSONObject(resultJson);
             JSONObject track = res.optJSONObject("track");
             String streamUrl = res.isNull("streamUrl") ? null : res.optString("streamUrl", null);
+            if (streamUrl != null && !streamUrl.isEmpty()) {
+                pendingLoadUrl = streamUrl;
+            }
 
             MediaItem resolvedItem;
             if (track != null) {

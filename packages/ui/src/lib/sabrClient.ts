@@ -1,4 +1,4 @@
-import { base64ToU8, u8ToBase64 as bgU8ToBase64, USER_AGENT } from "bgutils-js/utils";
+import { base64ToU8, u8ToBase64 as bgU8ToBase64 } from "bgutils-js/utils";
 import { NextRequestPolicy, StreamProtectionStatus, UMPPartId, VideoPlaybackAbrRequest } from "googlevideo/protos";
 import { SabrStream } from "googlevideo/sabr-stream";
 import type { SabrFormat } from "googlevideo/shared-types";
@@ -9,6 +9,10 @@ import { Constants, Innertube, Platform, YTNodes } from "youtubei.js/web";
 import { getTunifyTransport } from "./bridge";
 import { tunifyApi } from "./api";
 import { mintMobilePoToken, warmMobilePoToken } from "./mobilePoToken";
+
+// Keep proxy User-Agent aligned with BotGuardWorker and LocalProxyServer.
+const WEB_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 Platform.shim.eval = async (data) => {
   const fn = new Function(`"use strict"; ${data.output}`);
@@ -34,9 +38,17 @@ let activeAbort: AbortController | null = null;
 let prefetchAbort: AbortController | null = null;
 let prefetchingVideoId: string | null = null;
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string,
+  abortCtrl?: AbortController,
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+    const timer = setTimeout(() => {
+      abortCtrl?.abort(new DOMException(`${label} timed out`, "TimeoutError"));
+      reject(new Error(`${label} timed out`));
+    }, ms);
     promise.then(
       (val) => {
         clearTimeout(timer);
@@ -78,7 +90,7 @@ function createProxyFetch(
       hdrObj[key] = value;
     });
     if (!hdrObj["user-agent"] && !hdrObj["User-Agent"]) {
-      hdrObj["user-agent"] = USER_AGENT;
+      hdrObj["user-agent"] = WEB_USER_AGENT;
     }
 
     let body: BodyInit | undefined = init?.body ?? undefined;
@@ -97,15 +109,6 @@ function createProxyFetch(
       signal: init?.signal,
     });
   };
-}
-
-function u8ToBase64(u8: Uint8Array<ArrayBufferLike>): string {
-  let bin = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < u8.length; i += chunk) {
-    bin += String.fromCharCode(...u8.subarray(i, i + chunk));
-  }
-  return btoa(bin);
 }
 
 function isCommandUnavailableError(err: unknown): boolean {
@@ -165,7 +168,7 @@ function createWebViewSabrFetch(fallbackFetch: typeof fetch): typeof fetch {
         JSON.stringify({
           url: rawUrl,
           headers: hdrObj,
-          bodyB64: u8ToBase64(bodyU8),
+          bodyB64: bgU8ToBase64(bodyU8),
         }),
       );
     } catch (err) {
@@ -187,7 +190,8 @@ function createWebViewSabrFetch(fallbackFetch: typeof fetch): typeof fetch {
     };
     const bytes = base64ToU8(parsed.bodyB64 || "");
     reqCount += 1;
-    if (reqCount <= 6) {
+    const isDev = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
+    if (isDev && reqCount <= 6) {
       try {
         const parts: string[] = [];
         const ur = new UmpReader({
@@ -267,6 +271,8 @@ function pickFormatForQuality(formats: SabrFormat[], quality: AudioQuality): Sab
 
 const PLAYER_CACHE_TTL_MS = 10 * 60 * 1000;
 const playerResponseCache = new Map<string, { at: number; response: unknown }>();
+let innertubeSpsRejected = false;
+let watchExtractInFlight = false;
 
 export async function downloadAndIngestSabrTrack(
   proxyBaseUrl: string,
@@ -340,7 +346,12 @@ async function tryRunWatchExtractedSabr(
   videoId: string,
   quality: AudioQuality,
   controller: AbortController,
+  isPrefetch = false,
 ): Promise<SabrIngestMetadata | null> {
+  if (watchExtractInFlight && isPrefetch) {
+    return null;
+  }
+  watchExtractInFlight = true;
   let rawJson: string;
   try {
     rawJson = await tunifyApi.extractWatchSabr(videoId);
@@ -349,6 +360,8 @@ async function tryRunWatchExtractedSabr(
       return null;
     }
     throw err;
+  } finally {
+    watchExtractInFlight = false;
   }
 
   if (controller.signal.aborted) {
@@ -397,7 +410,7 @@ async function tryRunWatchExtractedSabr(
     videoPlaybackUstreamerConfig: extracted.uCfg,
     fetchFunction: createWebViewSabrFetch(proxyFetch),
     clientInfo,
-    poToken: u8ToBase64(new Uint8Array(poToken)),
+    poToken: bgU8ToBase64(new Uint8Array(poToken)),
     callbacks: {
       onMintPoToken: async () => new Uint8Array(poToken),
     },
@@ -410,7 +423,7 @@ async function tryRunWatchExtractedSabr(
     serverAbrStreamingUrl,
     sabr,
     controller,
-    false,
+    isPrefetch,
   );
 }
 
@@ -421,11 +434,41 @@ async function runSabrIngest(
   controller: AbortController,
   isPrefetch = false,
 ): Promise<SabrIngestMetadata> {
-  let ctx = await withTimeout(warmSabrSession(proxyBaseUrl), 15_000, "YouTube session init");
+  const isCapacitor = getTunifyTransport().kind === "capacitor";
+  let triedWatchPrimary = false;
+  if (isCapacitor && (!isPrefetch || (innertubeSpsRejected && !activeAbort))) {
+    triedWatchPrimary = true;
+    try {
+      const watchResult = await tryRunWatchExtractedSabr(
+        proxyBaseUrl,
+        videoId,
+        quality,
+        controller,
+        isPrefetch,
+      );
+      if (watchResult) {
+        return watchResult;
+      }
+    } catch (watchErr) {
+      if (
+        controller.signal.aborted ||
+        (watchErr instanceof DOMException && watchErr.name === "AbortError")
+      ) {
+        throw watchErr;
+      }
+      console.warn(
+        "[TunifySABR] watch-first SABR attempt failed, falling back:",
+        watchErr instanceof Error ? watchErr.message : String(watchErr),
+      );
+    }
+  }
+
+  let ctx = await withTimeout(warmSabrSession(proxyBaseUrl), 12_000, "YouTube session init");
   // Refresh Innertube player session if older than 45 minutes.
   if (Date.now() - ctx.createdAt > 45 * 60 * 1000) {
     warmPromise = null;
     playerResponseCache.clear();
+    innertubeSpsRejected = false;
     ctx = await withTimeout(warmSabrSession(proxyBaseUrl), 15_000, "YouTube session refresh");
   }
 
@@ -556,7 +599,7 @@ async function runSabrIngest(
 
       let initialPoToken: string | undefined;
       try {
-        initialPoToken = u8ToBase64(await withTimeout(mintPo(), 10_000, "Initial PO token"));
+        initialPoToken = bgU8ToBase64(await withTimeout(mintPo(), 10_000, "Initial PO token"));
       } catch {
         // let SabrStream attempt onMintPoToken / fallback handling
       }
@@ -607,15 +650,21 @@ async function runSabrIngest(
           isPrefetch,
         );
       } catch (passErr) {
+        const msg = passErr instanceof Error ? passErr.message : String(passErr);
+        const spsRejected = msg.includes("Stream protection rejected PO token");
+        if (spsRejected) {
+          innertubeSpsRejected = true;
+        }
         if (
           !preferMobileJs &&
           usedNativeMinter &&
+          !spsRejected &&
           !controller.signal.aborted &&
           !(passErr instanceof DOMException && passErr.name === "AbortError")
         ) {
           console.warn(
             "[TunifySABR] native PO token SABR pass failed, retrying with bgutils-js minter:",
-            passErr instanceof Error ? passErr.message : String(passErr),
+            msg,
           );
           return runInnertubeSabrPass(true);
         }
@@ -631,7 +680,7 @@ async function runSabrIngest(
     primaryError = err;
   }
 
-  if (!isPrefetch) {
+  if (!isPrefetch && !triedWatchPrimary) {
     try {
       const watchResult = await tryRunWatchExtractedSabr(
         proxyBaseUrl,
@@ -857,6 +906,7 @@ async function executeSabrDownload(
     lastError: null,
     rejectedSpsCount: 0,
   };
+  let totalBytes = 0;
   sabr.on("error", (err) => {
     console.error("[TunifySABR] stream error:", err);
     sabrState.lastError = err instanceof Error ? err : new Error(String(err));
@@ -865,7 +915,8 @@ async function executeSabrDownload(
     console.info("[TunifySABR] sps update:", JSON.stringify(sps));
     if (sps.status === 2 || sps.status === 3) {
       sabrState.rejectedSpsCount += 1;
-      if (sabrState.rejectedSpsCount >= 5 && !sabrState.lastError) {
+      const threshold = totalBytes === 0 ? 2 : 3;
+      if (sabrState.rejectedSpsCount >= threshold && !sabrState.lastError) {
         sabrState.lastError = new Error(`Stream protection rejected PO token (sps=${sps.status})`);
         void sabr.abort();
       }
@@ -878,14 +929,21 @@ async function executeSabrDownload(
     throw new DOMException("Superseded by newer track", "AbortError");
   }
 
-  const { audioStream, selectedFormats } = sabr.start({
-    enabledTrackTypes: EnabledTrackTypes.AUDIO_ONLY,
-    audioPreferences: { container: "mp4", preferredAudioCodec: "aac" },
-    audioFormat: (available) => pickFormatForQuality(available, quality),
-    stallDetectionMs: 12_000,
-    maxRetries: 3,
-    isPostLiveDvr: false,
-  });
+  let started: Awaited<ReturnType<SabrStream["start"]>>;
+  try {
+    started = sabr.start({
+      enabledTrackTypes: EnabledTrackTypes.AUDIO_ONLY,
+      audioPreferences: { container: "mp4", preferredAudioCodec: "aac" },
+      audioFormat: (available) => pickFormatForQuality(available, quality),
+      stallDetectionMs: 12_000,
+      maxRetries: 3,
+      isPostLiveDvr: false,
+    });
+  } catch (startErr) {
+    void sabr.abort();
+    throw startErr;
+  }
+  const { audioStream, selectedFormats } = started;
 
   const mime = selectedFormats.audioFormat.mimeType ?? 'audio/mp4; codecs="mp4a.40.2"';
   const isWebm = mime.includes("webm");
@@ -918,18 +976,34 @@ async function executeSabrDownload(
   controller.signal.addEventListener("abort", abortHandler, { once: true });
 
   const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
   const reader = audioStream.getReader();
   try {
     while (true) {
       if (controller.signal.aborted) {
         throw new DOMException("Superseded by newer track", "AbortError");
       }
-      const { done, value } = await withTimeout(
-        reader.read(),
-        18_000,
-        sabrState.lastError ? `Audio stream error (${sabrState.lastError.message})` : "Audio stream download",
-      );
+      const readTimeoutCtrl = new AbortController();
+      const onOuterAbort = () => readTimeoutCtrl.abort();
+      controller.signal.addEventListener("abort", onOuterAbort, { once: true });
+      const onReadTimeout = () => {
+        void sabr.abort();
+      };
+      readTimeoutCtrl.signal.addEventListener("abort", onReadTimeout, { once: true });
+      let readRes: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readRes = (await withTimeout(
+          reader.read(),
+          18_000,
+          sabrState.lastError
+            ? `Audio stream error (${sabrState.lastError.message})`
+            : "Audio stream download",
+          readTimeoutCtrl,
+        )) as ReadableStreamReadResult<Uint8Array>;
+      } finally {
+        controller.signal.removeEventListener("abort", onOuterAbort);
+        readTimeoutCtrl.signal.removeEventListener("abort", onReadTimeout);
+      }
+      const { done, value } = readRes;
       if (done) break;
       sabrState.rejectedSpsCount = 0;
       const copy = new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();

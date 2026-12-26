@@ -15,6 +15,7 @@
   let releases = $state<ReleaseLinks>({ ...DEFAULT_RELEASE_LINKS });
 
   let snapTimer: ReturnType<typeof setTimeout> | null = null;
+  let scrollRafId: number | null = null;
   let activeScrollAnim: ReturnType<typeof animate> | null = null;
   let isProgrammaticScroll = false;
   let wheelAccum = 0;
@@ -25,6 +26,10 @@
   function applyTheme(next: DeckTheme) {
     theme = next;
     document.documentElement.setAttribute("data-deck-theme", next);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute("content", next === "noir" ? "#16181e" : next === "crimson" ? "#eb2d1e" : "#e5dec9");
+    }
     try {
       localStorage.setItem("tunify.siteTheme", next);
     } catch {
@@ -124,6 +129,21 @@
     }
   }
 
+  function getSectionOffsetTop(index: number): number {
+    const sec = TRACK_SECTIONS[index];
+    if (!sec) return 0;
+    const el = document.getElementById(sec.id);
+    return el ? Math.max(0, el.offsetTop) : 0;
+  }
+
+  function scheduleScrollStateUpdate() {
+    if (scrollRafId !== null) return;
+    scrollRafId = requestAnimationFrame(() => {
+      scrollRafId = null;
+      updateScrollState();
+    });
+  }
+
   function handleWheel(e: WheelEvent) {
     if (!isDesktopViewport()) return;
     // Allow horizontal scroll or zoom gestures untouched
@@ -145,7 +165,8 @@
       const dir = wheelAccum > 0 ? 1 : -1;
       wheelAccum = 0;
       const nextIndex = Math.max(0, Math.min(TRACK_SECTIONS.length - 1, targetSectionIndex + dir));
-      if (nextIndex !== targetSectionIndex || Math.abs(window.scrollY - nextIndex * window.innerHeight) > 8) {
+      const nextOffset = getSectionOffsetTop(nextIndex);
+      if (nextIndex !== targetSectionIndex || Math.abs(window.scrollY - nextOffset) > 8) {
         lastStepAt = now;
         scrollToSection(nextIndex);
       }
@@ -153,7 +174,18 @@
   }
 
   function handleKeyDown(e: KeyboardEvent) {
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    if (!isDesktopViewport()) return;
+    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      target?.isContentEditable ||
+      target?.closest('[role="tablist"]')
+    ) {
+      return;
+    }
     if (e.key === "ArrowDown" || e.key === "PageDown") {
       e.preventDefault();
       scrollToSection(targetSectionIndex + 1);
@@ -180,8 +212,8 @@
     }
 
     updateScrollState();
-    window.addEventListener("scroll", updateScrollState, { passive: true });
-    window.addEventListener("resize", updateScrollState, { passive: true });
+    window.addEventListener("scroll", scheduleScrollStateUpdate, { passive: true });
+    window.addEventListener("resize", scheduleScrollStateUpdate, { passive: true });
     window.addEventListener("wheel", handleWheel, { passive: false });
     window.addEventListener("keydown", handleKeyDown);
 
@@ -191,9 +223,13 @@
 
     return () => {
       stopScrollAnim();
+      if (scrollRafId !== null) {
+        cancelAnimationFrame(scrollRafId);
+        scrollRafId = null;
+      }
       if (wheelResetTimer !== null) clearTimeout(wheelResetTimer);
-      window.removeEventListener("scroll", updateScrollState);
-      window.removeEventListener("resize", updateScrollState);
+      window.removeEventListener("scroll", scheduleScrollStateUpdate);
+      window.removeEventListener("resize", scheduleScrollStateUpdate);
       window.removeEventListener("wheel", handleWheel);
       window.removeEventListener("keydown", handleKeyDown);
     };

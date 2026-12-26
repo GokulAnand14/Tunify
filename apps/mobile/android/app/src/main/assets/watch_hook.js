@@ -6,6 +6,8 @@
   const VIDEO_ID = "__TUNIFY_VIDEO_ID__";
   const STARTED_AT = Date.now();
   const MAX_WAIT_MS = 9500;
+  const MAX_CANDIDATES = 64;
+  const DEBUG = false;
   const candidates = [];
   let firstPoSeenAt = 0;
   let done = false;
@@ -13,6 +15,7 @@
   let hardTimer = null;
 
   function dbg(msg) {
+    if (!DEBUG) return;
     try {
       if (window.__tunifyBgBridge && window.__tunifyBgBridge.onWatchDebug) {
         window.__tunifyBgBridge.onWatchDebug(REQ_ID + " " + msg);
@@ -230,6 +233,9 @@
       if (!view || view.byteLength < 16) return null;
       const poLen = extractPoTokenLen(view);
       const entry = { url: String(url), bodyB64: toB64(view), poLen: poLen, spsStatus: -1 };
+      if (candidates.length >= MAX_CANDIDATES) {
+        candidates.shift();
+      }
       candidates.push(entry);
       dbg("req#" + candidates.length + " poLen=" + poLen);
       tryResolve();

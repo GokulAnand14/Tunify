@@ -4,11 +4,28 @@ import groovy.json.JsonSlurper
 
 def pkgFile = file('../../package.json')
 def pkgVersion = pkgFile.exists() ? new JsonSlurper().parseText(pkgFile.text).version?.toString() : '1.0.0-beta'
-def semverCore = (pkgVersion ?: '1.0.0-beta').split('-')[0].split('\\.')
-def verMajor = semverCore.length > 0 && semverCore[0].isInteger() ? semverCore[0].toInteger() : 1
-def verMinor = semverCore.length > 1 && semverCore[1].isInteger() ? semverCore[1].toInteger() : 0
-def verPatch = semverCore.length > 2 && semverCore[2].isInteger() ? semverCore[2].toInteger() : 0
-def computedVersionCode = Math.max(5, verMajor * 10000 + verMinor * 100 + verPatch)
+def rawVersion = (pkgVersion ?: '1.0.0-beta').trim()
+def verParts = rawVersion.split('-', 2)
+def semverCore = verParts[0].split('\\.')
+def verMajor = semverCore.length > 0 && semverCore[0].isInteger() ? Math.max(0, Math.min(2000, semverCore[0].toInteger())) : 1
+def verMinor = semverCore.length > 1 && semverCore[1].isInteger() ? Math.max(0, Math.min(99, semverCore[1].toInteger())) : 0
+def verPatch = semverCore.length > 2 && semverCore[2].isInteger() ? Math.max(0, Math.min(99, semverCore[2].toInteger())) : 0
+def preOffset = 99
+if (verParts.length > 1) {
+    def pre = verParts[1].toLowerCase(java.util.Locale.ROOT)
+    def numMatcher = (pre =~ /(\d+)/)
+    def preNum = numMatcher.find() ? numMatcher.group(1).toInteger() : 0
+    if (pre.startsWith('alpha')) {
+        preOffset = Math.min(49, 20 + preNum)
+    } else if (pre.startsWith('beta')) {
+        preOffset = Math.min(79, 50 + preNum)
+    } else if (pre.startsWith('rc')) {
+        preOffset = Math.min(98, 80 + preNum)
+    } else {
+        preOffset = Math.min(19, preNum)
+    }
+}
+def computedVersionCode = Math.max(10501, verMajor * 1000000 + verMinor * 10000 + verPatch * 100 + preOffset)
 def envVersionCode = System.getenv('TUNIFY_ANDROID_VERSION_CODE')
 def resolvedVersionCode = (envVersionCode != null && envVersionCode.isInteger()) ? envVersionCode.toInteger() : computedVersionCode
 
@@ -50,12 +67,21 @@ android {
             }
         }
     }
+    splits {
+        abi {
+            enable true
+            reset()
+            include 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+            universalApk true
+        }
+    }
     buildTypes {
         release {
             if (hasReleaseSigning) {
                 signingConfig signingConfigs.release
             }
             minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }

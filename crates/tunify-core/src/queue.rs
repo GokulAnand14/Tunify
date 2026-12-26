@@ -140,7 +140,13 @@ impl QueueManager {
         self.order_pos = match current_idx {
             Some(cur) if cur == queue_index => {
                 let prev_pos = self.order_pos.unwrap_or(0);
-                Some(prev_pos.min(self.play_order.len() - 1))
+                if prev_pos < self.play_order.len() {
+                    Some(prev_pos)
+                } else if self.repeat == RepeatMode::All {
+                    Some(0)
+                } else {
+                    None
+                }
             }
             Some(cur) => {
                 let adjusted = if cur > queue_index { cur - 1 } else { cur };
@@ -413,5 +419,26 @@ mod tests {
         assert_eq!(q.current_track().map(|t| t.id.as_str()), Some("c"));
         assert!(q.shuffle());
         assert_eq!(q.repeat(), RepeatMode::All);
+    }
+
+    #[test]
+    fn removing_last_playing_track_respects_repeat_mode() {
+        let mut q = QueueManager::new();
+        q.set_queue(vec![make_track("a"), make_track("b")], 1);
+        q.set_repeat(RepeatMode::Off);
+        assert!(q.remove_at(1));
+        assert!(q.current_track().is_none());
+
+        let mut q_all = QueueManager::new();
+        q_all.set_queue(vec![make_track("a"), make_track("b")], 1);
+        q_all.set_repeat(RepeatMode::All);
+        assert!(q_all.remove_at(1));
+        assert_eq!(q_all.current_track().map(|t| t.id.as_str()), Some("a"));
+
+        let mut q_mid = QueueManager::new();
+        q_mid.set_queue(vec![make_track("a"), make_track("b"), make_track("c")], 1);
+        q_mid.set_repeat(RepeatMode::Off);
+        assert!(q_mid.remove_at(1));
+        assert_eq!(q_mid.current_track().map(|t| t.id.as_str()), Some("c"));
     }
 }

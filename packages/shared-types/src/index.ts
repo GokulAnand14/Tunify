@@ -41,6 +41,7 @@ export interface StreamInfo {
 export type PlaybackStatus = "stopped" | "loading" | "playing" | "paused" | "error";
 export type RepeatMode = "off" | "all" | "one";
 export type AudioQuality = "high" | "medium" | "low";
+export type UpdateChannel = "stable" | "beta";
 
 export interface PlaybackState {
   status: PlaybackStatus;
@@ -64,11 +65,43 @@ export interface Playlist {
   track_count: number;
   created_at: number;
   updated_at: number;
+  source_kind?: string;
+  source_id?: string;
+  last_synced_at?: number;
 }
 
 export interface PlaylistDetail {
   playlist: Playlist;
   tracks: Track[];
+}
+
+export type SpotifyEntityKind = "playlist" | "album" | "track" | "artist" | "csv";
+export type MatchConfidence = "high" | "medium" | "low";
+
+export interface SpotifyMatchEntry {
+  position: number;
+  source_title: string;
+  source_artists: string[];
+  source_duration_secs: number;
+  matched_track: Track;
+  score: number;
+  confidence: MatchConfidence;
+  alternatives?: Track[];
+}
+
+export interface SpotifySkippedItem {
+  title: string;
+  artists?: string[];
+  duration_secs?: number;
+  reason: string;
+}
+
+export interface SpotifyImportProgress {
+  phase: string;
+  completed: number;
+  total: number;
+  label?: string;
+  playlist_name?: string;
 }
 
 export interface SpotifyImportResult {
@@ -77,6 +110,10 @@ export interface SpotifyImportResult {
   matched_count: number;
   skipped_tracks: string[];
   truncated_at_limit: boolean;
+  entity_kind?: SpotifyEntityKind;
+  matches?: SpotifyMatchEntry[];
+  low_confidence_count?: number;
+  skipped_items?: SpotifySkippedItem[];
 }
 
 export interface LyricLine {
@@ -91,6 +128,15 @@ export interface LyricsResult {
   source: "lrclib" | "yt_captions" | "none";
 }
 
+export interface EqSettings {
+  enabled: boolean;
+  preamp_db: number;
+  bands_db: number[];
+  balance: number;
+  mono: boolean;
+  preset?: string;
+}
+
 export interface AppSettings {
   ai_enabled: boolean;
   nvidia_api_key_set: boolean;
@@ -99,6 +145,8 @@ export interface AppSettings {
   sponsorblock_enabled: boolean;
   preferred_audio_quality: AudioQuality;
   cache_max_mb: number;
+  update_channel: UpdateChannel;
+  eq?: EqSettings;
 }
 
 export interface AiLogEntry {
@@ -144,6 +192,7 @@ export interface AudioLevel {
   level: number;
   bass: number;
   peak: number;
+  bands?: number[];
 }
 
 export interface UpdateInfo {
@@ -154,10 +203,19 @@ export interface UpdateInfo {
   release_notes: string;
   release_url: string;
   download_url: string;
-  asset_name?: string;
-  published_at?: string;
+  asset_name?: string | null;
+  manifest_url?: string | null;
+  published_at?: string | null;
+  sha256?: string | null;
   platform: string;
+  is_prerelease: boolean;
+  channel: UpdateChannel;
   can_auto_install?: boolean;
+}
+
+export interface WebUpdateHook {
+  newVersion: string | null;
+  apply: () => Promise<void>;
 }
 
 export interface UpdateDownloadProgress {

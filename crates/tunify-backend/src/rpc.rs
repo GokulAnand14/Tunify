@@ -5,8 +5,8 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rand::RngCore;
@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tunify_core::{AppSettings, Track};
+use url::Url;
+
+/// Raised RPC body limit so large `import_library_json` payloads succeed.
+const MAX_RPC_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::engine::{
     AUDIO_LEVEL_EVENT, AudioLevelPayload, PLAYBACK_EVENT, SABR_REQUIRED_EVENT, SabrRequiredPayload,
@@ -97,7 +101,9 @@ impl TunifyRpcServer {
         let app = Router::new()
             .route(
                 "/api/rpc/{command}",
-                post(handle_rpc).options(handle_preflight),
+                post(handle_rpc)
+                    .options(handle_preflight)
+                    .layer(DefaultBodyLimit::max(MAX_RPC_BODY_BYTES)),
             )
             .route("/api/ws", get(handle_ws).options(handle_preflight))
             .with_state(state);
@@ -136,35 +142,75 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn with_cors_headers(mut resp: Response) -> Response {
+fn is_allowed_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if matches!(
+        trimmed,
+        "tauri://localhost"
+            | "http://tauri.localhost"
+            | "https://tauri.localhost"
+            | "capacitor://localhost"
+            | "ionic://localhost"
+            | "http://localhost"
+            | "https://localhost"
+            | "http://127.0.0.1"
+            | "https://127.0.0.1"
+    ) {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("localhost") | Some("127.0.0.1") | Some("[::1]")
+    )
+}
+
+fn with_cors_headers(req_headers: &HeaderMap, mut resp: Response) -> Response {
     let h = resp.headers_mut();
-    h.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    h.insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, OPTIONS"),
-    );
-    h.insert(
-        header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Content-Type, X-Tunify-Token"),
-    );
-    h.insert(
-        HeaderName::from_static("access-control-allow-private-network"),
-        HeaderValue::from_static("true"),
-    );
+    h.insert(header::VARY, HeaderValue::from_static("Origin"));
+    if let Some(origin_raw) = req_headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if is_allowed_origin(origin_raw) {
+            if let Ok(val) = HeaderValue::from_str(origin_raw.trim()) {
+                h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+                h.insert(
+                    header::ACCESS_CONTROL_ALLOW_METHODS,
+                    HeaderValue::from_static("GET, POST, OPTIONS"),
+                );
+                h.insert(
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    HeaderValue::from_static("Content-Type, X-Tunify-Token"),
+                );
+            }
+        }
+    }
     resp
 }
 
-async fn handle_preflight() -> Response {
-    with_cors_headers(StatusCode::NO_CONTENT.into_response())
+async fn handle_preflight(headers: HeaderMap) -> Response {
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if !is_allowed_origin(origin) {
+            return with_cors_headers(&headers, StatusCode::FORBIDDEN.into_response());
+        }
+    }
+    with_cors_headers(&headers, StatusCode::NO_CONTENT.into_response())
 }
 
-fn ok_json<T: Serialize>(res: Result<T, String>) -> Response {
+fn ok_json<T: Serialize>(req_headers: &HeaderMap, res: Result<T, String>) -> Response {
     match res {
         Ok(val) => match serde_json::to_vec(&val) {
             Ok(bytes) => with_cors_headers(
+                req_headers,
                 (
                     StatusCode::OK,
                     [(header::CONTENT_TYPE, "application/json")],
@@ -173,10 +219,11 @@ fn ok_json<T: Serialize>(res: Result<T, String>) -> Response {
                     .into_response(),
             ),
             Err(err) => with_cors_headers(
+                req_headers,
                 (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
             ),
         },
-        Err(msg) => with_cors_headers((StatusCode::BAD_REQUEST, msg).into_response()),
+        Err(msg) => with_cors_headers(req_headers, (StatusCode::BAD_REQUEST, msg).into_response()),
     }
 }
 
@@ -334,6 +381,21 @@ struct RemoveFromPlaylistArg {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ImportSpotifyCsvArg {
+    csv_content: String,
+    playlist_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplacePlaylistTrackArg {
+    playlist_id: String,
+    position: usize,
+    track: Track,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ImportJsonArg {
     json: String,
 }
@@ -376,7 +438,10 @@ async fn handle_rpc(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if !constant_time_eq(supplied, &state.token) {
-        return with_cors_headers((StatusCode::UNAUTHORIZED, "unauthorized").into_response());
+        return with_cors_headers(
+            &headers,
+            (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+        );
     }
 
     let engine = &state.engine;
@@ -384,53 +449,53 @@ async fn handle_rpc(
         "search_music" => {
             let args: QueryArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.search_music(args.query).await)
+            ok_json(&headers, engine.search_music(args.query).await)
         }
         "get_search_suggestions" => {
             let args: QueryArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.get_search_suggestions(args.query).await)
+            ok_json(&headers, engine.get_search_suggestions(args.query).await)
         }
-        "get_proxy_base_url" => ok_json(Ok(engine.get_proxy_base_url())),
+        "get_proxy_base_url" => ok_json(&headers, Ok(engine.get_proxy_base_url())),
         "mint_po_token" => {
             let args: VideoIdArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.mint_po_token(args.video_id).await)
+            ok_json(&headers, engine.mint_po_token(args.video_id).await)
         }
         "extract_watch_sabr" => {
             let args: VideoIdArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.extract_watch_sabr(args.video_id).await)
+            ok_json(&headers, engine.extract_watch_sabr(args.video_id).await)
         }
         "sabr_fetch" => {
             let args: PayloadJsonArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.sabr_fetch(args.payload_json).await)
+            ok_json(&headers, engine.sabr_fetch(args.payload_json).await)
         }
-        "get_home_recommendations" => ok_json(engine.get_home_recommendations().await),
+        "get_home_recommendations" => ok_json(&headers, engine.get_home_recommendations().await),
         "get_track_radio" => {
             let args: VideoIdArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.get_track_radio(args.video_id).await)
+            ok_json(&headers, engine.get_track_radio(args.video_id).await)
         }
         "import_youtube_playlist" => {
             let args: ImportPlaylistArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(
+            ok_json(&headers, 
                 engine
                     .import_youtube_playlist(args.url_or_id, args.playlist_name)
                     .await,
@@ -439,20 +504,39 @@ async fn handle_rpc(
         "import_spotify_playlist" => {
             let args: ImportPlaylistArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(
+            ok_json(&headers, 
                 engine
                     .import_spotify_playlist(args.url_or_id, args.playlist_name)
                     .await,
             )
         }
+        "import_spotify_csv" => {
+            let args: ImportSpotifyCsvArg = match parse_args(&body) {
+                Ok(a) => a,
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
+            };
+            ok_json(
+                &headers,
+                engine
+                    .import_spotify_csv(args.csv_content, args.playlist_name)
+                    .await,
+            )
+        }
+        "sync_spotify_playlist" => {
+            let args: PlaylistIdArg = match parse_args(&body) {
+                Ok(a) => a,
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
+            };
+            ok_json(&headers, engine.sync_spotify_playlist(args.playlist_id).await)
+        }
         "play_track" => {
             let args: PlayTrackArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(
+            ok_json(&headers, 
                 engine
                     .play_track(args.track, args.queue, args.start_index)
                     .await,
@@ -461,9 +545,9 @@ async fn handle_rpc(
         "replace_queue_preserving_current" => {
             let args: ReplaceQueueArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(
+            ok_json(&headers, 
                 engine
                     .replace_queue_preserving_current(args.track, args.upcoming)
                     .await,
@@ -472,9 +556,9 @@ async fn handle_rpc(
         "commit_ingested_track" => {
             let args: CommitIngestedArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(
+            ok_json(&headers, 
                 engine
                     .commit_ingested_track(
                         args.track,
@@ -489,69 +573,69 @@ async fn handle_rpc(
         "report_playback_error" => {
             let args: ReportErrorArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(
+            ok_json(&headers, 
                 engine
                     .report_playback_error(args.track_id, args.message)
                     .await,
             )
         }
-        "toggle_play_pause" => ok_json(engine.toggle_play_pause().await),
-        "next_track" => ok_json(engine.next_track().await),
-        "previous_track" => ok_json(engine.previous_track().await),
+        "toggle_play_pause" => ok_json(&headers, engine.toggle_play_pause().await),
+        "next_track" => ok_json(&headers, engine.next_track().await),
+        "previous_track" => ok_json(&headers, engine.previous_track().await),
         "seek_to" => {
             let args: SeekArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.seek_to(args.position_secs).await)
+            ok_json(&headers, engine.seek_to(args.position_secs).await)
         }
         "set_volume" => {
             let args: VolumeArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.set_volume(args.volume).await)
+            ok_json(&headers, engine.set_volume(args.volume).await)
         }
-        "toggle_shuffle" => ok_json(engine.toggle_shuffle().await),
-        "cycle_repeat" => ok_json(engine.cycle_repeat().await),
+        "toggle_shuffle" => ok_json(&headers, engine.toggle_shuffle().await),
+        "cycle_repeat" => ok_json(&headers, engine.cycle_repeat().await),
         "enqueue_track" => {
             let args: EnqueueArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.enqueue_track(args.track, args.play_next).await)
+            ok_json(&headers, engine.enqueue_track(args.track, args.play_next).await)
         }
         "remove_from_queue" => {
             let args: IndexArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.remove_from_queue(args.index).await)
+            ok_json(&headers, engine.remove_from_queue(args.index).await)
         }
         "move_queue_item" => {
             let args: MoveQueueArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.move_queue_item(args.from_index, args.to_index).await)
+            ok_json(&headers, engine.move_queue_item(args.from_index, args.to_index).await)
         }
-        "clear_queue" => ok_json(engine.clear_queue().await),
-        "get_playback_state" => ok_json(Ok(engine.get_playback_state())),
+        "clear_queue" => ok_json(&headers, engine.clear_queue().await),
+        "get_playback_state" => ok_json(&headers, Ok(engine.get_playback_state())),
         "set_incognito_mode" => {
             let args: EnabledArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.set_incognito_mode(args.enabled).await)
+            ok_json(&headers, engine.set_incognito_mode(args.enabled).await)
         }
         "mobile_sync_audio" => {
             let args: MobileSyncArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(
+            ok_json(&headers, 
                 engine
                     .mobile_sync_audio(args.position_secs, args.duration_secs, args.ended)
                     .await,
@@ -560,46 +644,46 @@ async fn handle_rpc(
         "toggle_like" => {
             let args: TrackArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.toggle_like(args.track).await)
+            ok_json(&headers, engine.toggle_like(args.track).await)
         }
-        "list_liked_tracks" => ok_json(engine.list_liked_tracks().await),
+        "list_liked_tracks" => ok_json(&headers, engine.list_liked_tracks().await),
         "list_history" => {
             let args: LimitArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.list_history(args.limit).await)
+            ok_json(&headers, engine.list_history(args.limit).await)
         }
-        "list_playlists" => ok_json(engine.list_playlists().await),
+        "list_playlists" => ok_json(&headers, engine.list_playlists().await),
         "create_playlist" => {
             let args: CreatePlaylistArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.create_playlist(args.name, args.description).await)
+            ok_json(&headers, engine.create_playlist(args.name, args.description).await)
         }
         "delete_playlist" => {
             let args: PlaylistIdArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.delete_playlist(args.playlist_id).await)
+            ok_json(&headers, engine.delete_playlist(args.playlist_id).await)
         }
         "get_playlist_detail" => {
             let args: PlaylistIdArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.get_playlist_detail(args.playlist_id).await)
+            ok_json(&headers, engine.get_playlist_detail(args.playlist_id).await)
         }
         "add_track_to_playlist" => {
             let args: AddToPlaylistArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(
+            ok_json(&headers, 
                 engine
                     .add_track_to_playlist(args.playlist_id, args.track)
                     .await,
@@ -608,76 +692,89 @@ async fn handle_rpc(
         "remove_track_from_playlist" => {
             let args: RemoveFromPlaylistArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(
+            ok_json(&headers, 
                 engine
                     .remove_track_from_playlist(args.playlist_id, args.position)
                     .await,
             )
         }
-        "export_library_json" => ok_json(engine.export_library_json().await),
+        "replace_playlist_track" => {
+            let args: ReplacePlaylistTrackArg = match parse_args(&body) {
+                Ok(a) => a,
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
+            };
+            ok_json(
+                &headers,
+                engine
+                    .replace_playlist_track(args.playlist_id, args.position, args.track)
+                    .await,
+            )
+        }
+        "export_library_json" => ok_json(&headers, engine.export_library_json().await),
         "import_library_json" => {
             let args: ImportJsonArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.import_library_json(args.json).await)
+            ok_json(&headers, engine.import_library_json(args.json).await)
         }
         "fetch_lyrics" => {
             let args: TrackArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.fetch_lyrics(args.track).await)
+            ok_json(&headers, engine.fetch_lyrics(args.track).await)
         }
-        "get_settings" => ok_json(engine.get_settings().await),
+        "get_settings" => ok_json(&headers, engine.get_settings().await),
         "update_settings" => {
             let args: UpdateSettingsArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(
+            ok_json(&headers, 
                 engine
                     .update_settings(args.settings, args.nvidia_api_key)
                     .await,
             )
         }
-        "clear_nvidia_api_key" => ok_json(engine.clear_nvidia_api_key().await),
-        "get_transparency_snapshot" => ok_json(engine.get_transparency_snapshot().await),
-        "clear_audio_cache" => ok_json(engine.clear_audio_cache().await),
-        "clear_listening_history" => ok_json(engine.clear_listening_history().await),
-        "clear_library_data" => ok_json(engine.clear_library_data().await),
-        "factory_reset_app" => ok_json(engine.factory_reset_app().await),
-        "ai_test_connection" => ok_json(engine.ai_test_connection().await),
+        "clear_nvidia_api_key" => ok_json(&headers, engine.clear_nvidia_api_key().await),
+        "get_transparency_snapshot" => ok_json(&headers, engine.get_transparency_snapshot().await),
+        "clear_audio_cache" => ok_json(&headers, engine.clear_audio_cache().await),
+        "clear_listening_history" => ok_json(&headers, engine.clear_listening_history().await),
+        "clear_library_data" => ok_json(&headers, engine.clear_library_data().await),
+        "factory_reset_app" => ok_json(&headers, engine.factory_reset_app().await),
+        "ai_test_connection" => ok_json(&headers, engine.ai_test_connection().await),
         "ai_generate_playlist" => {
             let args: PromptArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.ai_generate_playlist(args.prompt).await)
+            ok_json(&headers, engine.ai_generate_playlist(args.prompt).await)
         }
         "ai_suggest_next" => {
             let args: CountArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(engine.ai_suggest_next(args.count).await)
+            ok_json(&headers, engine.ai_suggest_next(args.count).await)
         }
         "ai_analyze_lyrics" => {
             let args: AnalyzeLyricsArg = match parse_args(&body) {
                 Ok(a) => a,
-                Err(e) => return ok_json::<()>(Err(e)),
+                Err(e) => return ok_json::<()>(&headers, Err(e)),
             };
-            ok_json(
+            ok_json(&headers, 
                 engine
                     .ai_analyze_lyrics(args.track, args.lyrics, args.target_language)
                     .await,
             )
         }
-        "get_app_version" => ok_json(Ok(engine.get_app_version())),
-        "check_for_update" => ok_json(engine.check_for_update().await),
+        "get_app_version" => ok_json(&headers, Ok(engine.get_app_version())),
+        "check_for_update" => ok_json(&headers, engine.check_for_update().await),
         other => with_cors_headers(
+            &headers,
             (StatusCode::NOT_FOUND, format!("unknown command: {other}")).into_response(),
         ),
     }
@@ -686,11 +783,20 @@ async fn handle_rpc(
 async fn handle_ws(
     ws: WebSocketUpgrade,
     Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
     State(state): State<RpcState>,
 ) -> Response {
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if !is_allowed_origin(origin) {
+            return with_cors_headers(&headers, StatusCode::FORBIDDEN.into_response());
+        }
+    }
     let supplied = params.get("token").map(String::as_str).unwrap_or("");
     if !constant_time_eq(supplied, &state.token) {
-        return with_cors_headers((StatusCode::UNAUTHORIZED, "unauthorized").into_response());
+        return with_cors_headers(
+            &headers,
+            (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+        );
     }
     ws.on_upgrade(move |socket| serve_ws(socket, state))
 }
@@ -734,5 +840,77 @@ async fn serve_ws(mut socket: WebSocket, state: RpcState) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cors_allowlist_accepts_only_local_app_origins() {
+        assert!(is_allowed_origin("tauri://localhost"));
+        assert!(is_allowed_origin("http://tauri.localhost"));
+        assert!(is_allowed_origin("https://tauri.localhost"));
+        assert!(is_allowed_origin("capacitor://localhost"));
+        assert!(is_allowed_origin("http://localhost"));
+        assert!(is_allowed_origin("http://localhost:1420"));
+        assert!(is_allowed_origin("http://127.0.0.1:5173"));
+        assert!(is_allowed_origin("https://127.0.0.1"));
+
+        assert!(!is_allowed_origin("https://evil.example"));
+        assert!(!is_allowed_origin("http://localhost.evil.example"));
+        assert!(!is_allowed_origin("http://user:pass@localhost:1420"));
+        assert!(!is_allowed_origin("http://localhost:1420/path"));
+        assert!(!is_allowed_origin("null"));
+        assert!(!is_allowed_origin("*"));
+    }
+
+    #[test]
+    fn cors_response_echoes_allowed_origin_and_sets_vary() {
+        let mut req = HeaderMap::new();
+        req.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:1420"),
+        );
+        let resp = with_cors_headers(&req, StatusCode::OK.into_response());
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://localhost:1420")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
+        assert!(
+            resp.headers()
+                .get("access-control-allow-private-network")
+                .is_none()
+        );
+
+        let mut evil = HeaderMap::new();
+        evil.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        let evil_resp = with_cors_headers(&evil, StatusCode::OK.into_response());
+        assert!(
+            evil_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn constant_time_eq_checks_exact_match() {
+        assert!(constant_time_eq("abc123", "abc123"));
+        assert!(!constant_time_eq("abc123", "abc124"));
+        assert!(!constant_time_eq("abc123", "abc12"));
+        assert!(!constant_time_eq("", "a"));
     }
 }

@@ -18,7 +18,11 @@ interface ApkUpdateResult {
 interface TunifyEnginePlugin {
   startEngine(): Promise<EngineConfig>;
   setSystemBars(options: { backgroundColor: string }): Promise<void>;
-  installApkUpdate(options: { url: string; fileName?: string }): Promise<ApkUpdateResult>;
+  installApkUpdate(options: {
+    url: string;
+    fileName?: string;
+    sha256?: string;
+  }): Promise<ApkUpdateResult>;
   addListener(
     eventName: "apkUpdateProgress",
     listenerFunc: (data: UpdateDownloadProgress) => void,
@@ -106,6 +110,7 @@ export function createCapacitorTransport(): TunifyTransport {
       if (hasListeners() && reconnectTimer === null) {
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
+          reconnectDelayMs = Math.min(3000, Math.round(reconnectDelayMs * 1.6));
           void ensureWebSocket();
         }, reconnectDelayMs);
       }
@@ -168,7 +173,16 @@ export function createCapacitorTransport(): TunifyTransport {
     },
 
     async openExternalUrl(url: string): Promise<void> {
-      window.open(url, "_blank", "noopener,noreferrer");
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
+        throw new Error("Invalid external URL.");
+      }
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+        throw new Error(`Blocked unsupported external URL protocol: ${parsed.protocol}`);
+      }
+      window.open(parsed.toString(), "_blank", "noopener,noreferrer");
     },
 
     async installAppUpdate(
@@ -205,7 +219,8 @@ export function createCapacitorTransport(): TunifyTransport {
       try {
         const res = await TunifyEngine.installApkUpdate({
           url: info.download_url,
-          fileName: info.asset_name,
+          fileName: info.asset_name ?? undefined,
+          sha256: info.sha256 ?? undefined,
         });
         if (res.status === "permission_required") {
           awaitingPermissionReturn = true;

@@ -194,6 +194,11 @@
   }
 
   function stepAnimation(nowMs: number) {
+    if (typeof document !== "undefined" && document.hidden) {
+      rafId = null;
+      lastFrameMs = 0;
+      return;
+    }
     if (lastFrameMs === 0) lastFrameMs = nowMs;
     const dt = Math.min((nowMs - lastFrameMs) / 1000, 0.05);
     lastFrameMs = nowMs;
@@ -266,6 +271,7 @@
   }
 
   function ensureAnimating() {
+    if (typeof document !== "undefined" && document.hidden) return;
     if (rafId === null) {
       lastFrameMs = 0;
       rafId = requestAnimationFrame(stepAnimation);
@@ -291,9 +297,14 @@
       ensureAnimating();
     };
     mq.addEventListener("change", onMqChange);
+    const onVisibility = () => {
+      if (!document.hidden) ensureAnimating();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     applyPlatterVisuals();
     return () => {
       mq.removeEventListener("change", onMqChange);
+      document.removeEventListener("visibilitychange", onVisibility);
       if (rafId !== null) cancelAnimationFrame(rafId);
       if (hoverTipTimer !== null) clearTimeout(hoverTipTimer);
       if (heartBurstTimer !== null) clearTimeout(heartBurstTimer);
@@ -559,6 +570,15 @@
     const cur = (playback.queue_index ?? 0) + 1;
     return `${cur} - ${playback.queue.length}`;
   });
+
+  const EMPTY_BANDS = Array.from({ length: 16 }, () => 0);
+  let spectrumBands = $derived.by(() => {
+    if (!isPlaying) return EMPTY_BANDS;
+    if (audioLevel.bands && audioLevel.bands.length === 16) {
+      return audioLevel.bands;
+    }
+    return EMPTY_BANDS;
+  });
 </script>
 
 <div class="turntable-shell">
@@ -726,6 +746,15 @@
               {/if}
             </div>
             <span class="counter mono">{queueIndexDisplay}</span>
+          </div>
+
+          <div class="spectrum-strip" class:active={isPlaying} aria-hidden="true">
+            {#each spectrumBands as mag, idx (idx)}
+              <span
+                class="spec-bar"
+                style={`transform: scaleY(${Math.max(0.12, Math.min(1, mag)).toFixed(3)})`}
+              ></span>
+            {/each}
           </div>
 
           {#if isLoading || activeLyricSnippet}
@@ -1371,6 +1400,29 @@
   .sub-meta {
     font-size: 11.5px;
     color: var(--stage-muted);
+  }
+
+  .spectrum-strip {
+    display: flex;
+    align-items: flex-end;
+    gap: 3px;
+    height: 18px;
+    width: min(220px, 100%);
+    opacity: 0.35;
+    transition: opacity 180ms ease;
+  }
+
+  .spectrum-strip.active {
+    opacity: 0.92;
+  }
+
+  .spec-bar {
+    flex: 1;
+    height: 100%;
+    border-radius: 2px;
+    background: var(--stage-accent);
+    transform-origin: bottom center;
+    transition: transform 65ms linear;
   }
 
   .counter {

@@ -14,25 +14,38 @@ public final class TunifyNative {
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final Object ENGINE_LOCK = new Object();
+    private static final Object PENDING_LOCK = new Object();
     private static volatile TunifyMediaService activeService;
     private static volatile BotGuardWorker botGuardWorker;
     private static volatile Context appContext;
     private static volatile String cachedEngineJson;
-    private static volatile String pendingDirectiveJson;
+    private static final java.util.List<String> pendingDirectives = new java.util.ArrayList<>();
     private static volatile String pendingMetadataJson;
 
     private static final TunifyNativeCallback BRIDGE_CALLBACK = new TunifyNativeCallback() {
         @Override
         public void onAudioDirective(String directiveJson) {
-            pendingDirectiveJson = directiveJson;
             MAIN_HANDLER.post(() -> {
                 TunifyMediaService svc = activeService;
                 if (svc != null) {
                     svc.handleDirectiveJson(directiveJson);
-                } else if (appContext != null) {
+                    return;
+                }
+                synchronized (PENDING_LOCK) {
+                    // Reset queue on load/stop so stale directives never outlive a new track.
+                    if (directiveJson != null && (directiveJson.contains("\"load\"") || directiveJson.contains("\"stop\""))) {
+                        pendingDirectives.clear();
+                    }
+                    if (pendingDirectives.size() > 8) {
+                        pendingDirectives.remove(0);
+                    }
+                    pendingDirectives.add(directiveJson);
+                }
+                if (appContext != null) {
                     try {
                         appContext.startService(new Intent(appContext, TunifyMediaService.class));
                     } catch (Throwable ignored) {
+                        // Service may already be binding via MediaController; pendingDirectives replays on attach.
                     }
                 }
             });
@@ -116,9 +129,21 @@ public final class TunifyNative {
         if (meta != null) {
             MAIN_HANDLER.post(() -> service.handleMetadataJson(meta));
         }
-        String dir = pendingDirectiveJson;
-        if (dir != null) {
-            MAIN_HANDLER.post(() -> service.handleDirectiveJson(dir));
+        final java.util.List<String> dirs;
+        synchronized (PENDING_LOCK) {
+            if (pendingDirectives.isEmpty()) {
+                dirs = java.util.Collections.emptyList();
+            } else {
+                dirs = new java.util.ArrayList<>(pendingDirectives);
+                pendingDirectives.clear();
+            }
+        }
+        if (!dirs.isEmpty()) {
+            MAIN_HANDLER.post(() -> {
+                for (String dir : dirs) {
+                    service.handleDirectiveJson(dir);
+                }
+            });
         }
     }
 

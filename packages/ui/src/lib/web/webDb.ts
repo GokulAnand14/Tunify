@@ -1,10 +1,12 @@
 import type {
   AppSettings,
+  EqSettings,
   LyricsResult,
   Playlist,
   PlaylistDetail,
   RepeatMode,
   Track,
+  UpdateChannel,
 } from "@tunify/shared-types";
 
 export interface PersistedPlaybackSession {
@@ -43,6 +45,9 @@ interface PlaylistRecord {
   description?: string;
   createdAt: number;
   updatedAt: number;
+  sourceKind?: string;
+  sourceId?: string;
+  lastSyncedAt?: number;
   tracks: Track[];
 }
 
@@ -57,6 +62,18 @@ const DB_NAME = "tunify-web-db";
 const DB_VERSION = 1;
 const STORES = ["likes", "history", "playlists", "lyrics", "audioCache", "kv"] as const;
 
+const DEFAULT_EQ_SETTINGS: EqSettings = {
+  enabled: false,
+  preamp_db: 0,
+  bands_db: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  balance: 0,
+  mono: false,
+};
+
+export function defaultUpdateChannel(version = ""): UpdateChannel {
+  return version.includes("-") ? "beta" : "stable";
+}
+
 export const DEFAULT_WEB_SETTINGS: AppSettings = {
   ai_enabled: false,
   nvidia_api_key_set: false,
@@ -65,7 +82,47 @@ export const DEFAULT_WEB_SETTINGS: AppSettings = {
   sponsorblock_enabled: true,
   preferred_audio_quality: "high",
   cache_max_mb: 1024,
+  update_channel: defaultUpdateChannel(),
+  eq: {
+    ...DEFAULT_EQ_SETTINGS,
+    bands_db: [...DEFAULT_EQ_SETTINGS.bands_db],
+  },
 };
+
+function mergeEqSettings(raw?: Partial<EqSettings>): EqSettings {
+  const bands = Array.from({ length: 10 }, (_, i) => {
+    const v = raw?.bands_db?.[i];
+    return typeof v === "number" && Number.isFinite(v) ? v : 0;
+  });
+  return {
+    enabled: typeof raw?.enabled === "boolean" ? raw.enabled : DEFAULT_EQ_SETTINGS.enabled,
+    preamp_db:
+      typeof raw?.preamp_db === "number" && Number.isFinite(raw.preamp_db)
+        ? raw.preamp_db
+        : DEFAULT_EQ_SETTINGS.preamp_db,
+    bands_db: bands,
+    balance:
+      typeof raw?.balance === "number" && Number.isFinite(raw.balance)
+        ? raw.balance
+        : DEFAULT_EQ_SETTINGS.balance,
+    mono: typeof raw?.mono === "boolean" ? raw.mono : DEFAULT_EQ_SETTINGS.mono,
+    preset: typeof raw?.preset === "string" ? raw.preset : undefined,
+  };
+}
+
+function isValidTrack(value: unknown): value is Track {
+  if (!value || typeof value !== "object") return false;
+  const t = value as Record<string, unknown>;
+  return (
+    typeof t.id === "string" &&
+    t.id.trim().length > 0 &&
+    typeof t.title === "string" &&
+    t.title.trim().length > 0 &&
+    Array.isArray(t.artists) &&
+    typeof t.duration_secs === "number" &&
+    Number.isFinite(t.duration_secs)
+  );
+}
 
 function nowUnix(): number {
   return Math.floor(Date.now() / 1000);
@@ -84,6 +141,7 @@ function toPlain<T>(value: T): T {
 
 export class WebDatabase {
   private dbPromise: Promise<IDBDatabase | null> | null = null;
+  private dbFailed = false;
   private memLikes = new Map<string, LikeRecord>();
   private memHistory = new Map<string, HistoryRecord>();
   private memPlaylists = new Map<string, PlaylistRecord>();
@@ -92,10 +150,11 @@ export class WebDatabase {
   private memKv = new Map<string, unknown>();
 
   private openDb(): Promise<IDBDatabase | null> {
+    if (this.dbFailed) return Promise.resolve(null);
     if (this.dbPromise) return this.dbPromise;
     if (typeof indexedDB === "undefined") {
-      this.dbPromise = Promise.resolve(null);
-      return this.dbPromise;
+      this.dbFailed = true;
+      return Promise.resolve(null);
     }
     this.dbPromise = new Promise<IDBDatabase | null>((resolve) => {
       try {
@@ -121,9 +180,29 @@ export class WebDatabase {
             db.createObjectStore("kv", { keyPath: "key" });
           }
         };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
-      } catch {
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => {
+            db.close();
+            this.dbPromise = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          console.warn("[TunifyWebDB] indexedDB.open failed:", req.error);
+          this.dbFailed = true;
+          this.dbPromise = null;
+          resolve(null);
+        };
+        req.onblocked = () => {
+          console.warn("[TunifyWebDB] indexedDB.open blocked by another tab");
+          this.dbPromise = null;
+          resolve(null);
+        };
+      } catch (err) {
+        console.warn("[TunifyWebDB] indexedDB.open threw:", err);
+        this.dbFailed = true;
+        this.dbPromise = null;
         resolve(null);
       }
     });
@@ -166,18 +245,24 @@ export class WebDatabase {
   private async putOne(storeName: (typeof STORES)[number], value: unknown): Promise<void> {
     const db = await this.openDb();
     if (!db) return;
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve, reject) => {
       try {
         const tx = db.transaction(storeName, "readwrite");
         tx.objectStore(storeName).put(value);
         tx.oncomplete = () => resolve();
         tx.onerror = () => {
-          console.warn(`[TunifyWebDB] putOne failed on ${storeName}:`, tx.error);
-          resolve();
+          const err = tx.error ?? new Error(`IndexedDB putOne failed on ${storeName}`);
+          console.warn(`[TunifyWebDB] putOne failed on ${storeName}:`, err);
+          reject(err);
+        };
+        tx.onabort = () => {
+          const err = tx.error ?? new Error(`IndexedDB putOne aborted on ${storeName}`);
+          console.warn(`[TunifyWebDB] putOne aborted on ${storeName}:`, err);
+          reject(err);
         };
       } catch (err) {
         console.warn(`[TunifyWebDB] putOne threw on ${storeName}:`, err);
-        resolve();
+        reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
@@ -185,14 +270,19 @@ export class WebDatabase {
   private async deleteOne(storeName: (typeof STORES)[number], key: string): Promise<void> {
     const db = await this.openDb();
     if (!db) return;
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve, reject) => {
       try {
         const tx = db.transaction(storeName, "readwrite");
         tx.objectStore(storeName).delete(key);
         tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch {
-        resolve();
+        tx.onerror = () => {
+          reject(tx.error ?? new Error(`IndexedDB deleteOne failed on ${storeName}`));
+        };
+        tx.onabort = () => {
+          reject(tx.error ?? new Error(`IndexedDB deleteOne aborted on ${storeName}`));
+        };
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
@@ -200,14 +290,19 @@ export class WebDatabase {
   private async clearStore(storeName: (typeof STORES)[number]): Promise<void> {
     const db = await this.openDb();
     if (!db) return;
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve, reject) => {
       try {
         const tx = db.transaction(storeName, "readwrite");
         tx.objectStore(storeName).clear();
         tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch {
-        resolve();
+        tx.onerror = () => {
+          reject(tx.error ?? new Error(`IndexedDB clearStore failed on ${storeName}`));
+        };
+        tx.onabort = () => {
+          reject(tx.error ?? new Error(`IndexedDB clearStore aborted on ${storeName}`));
+        };
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
@@ -273,7 +368,75 @@ export class WebDatabase {
         track_count: r.tracks.length,
         created_at: r.createdAt,
         updated_at: r.updatedAt,
+        source_kind: r.sourceKind,
+        source_id: r.sourceId,
+        last_synced_at: r.lastSyncedAt,
       }));
+  }
+
+  async setPlaylistSource(
+    playlistId: string,
+    sourceKind: string,
+    sourceId: string,
+    lastSyncedAt?: number,
+  ): Promise<void> {
+    const rec =
+      (await this.getOne<PlaylistRecord>("playlists", playlistId)) ??
+      this.memPlaylists.get(playlistId);
+    if (!rec) throw new Error("Playlist not found");
+    rec.sourceKind = sourceKind;
+    rec.sourceId = sourceId;
+    rec.lastSyncedAt = lastSyncedAt;
+    rec.updatedAt = nowUnix();
+    this.memPlaylists.set(rec.id, rec);
+    await this.putOne("playlists", toPlain(rec));
+  }
+
+  async replacePlaylistTracks(
+    playlistId: string,
+    tracks: Track[],
+    lastSyncedAt?: number,
+  ): Promise<void> {
+    const rec =
+      (await this.getOne<PlaylistRecord>("playlists", playlistId)) ??
+      this.memPlaylists.get(playlistId);
+    if (!rec) throw new Error("Playlist not found");
+    const seen = new Set<string>();
+    const nextTracks: Track[] = [];
+    for (const t of tracks) {
+      if (seen.has(t.id)) continue;
+      seen.add(t.id);
+      nextTracks.push(toPlain(t));
+    }
+    rec.tracks = nextTracks;
+    rec.updatedAt = nowUnix();
+    if (lastSyncedAt !== undefined) rec.lastSyncedAt = lastSyncedAt;
+    this.memPlaylists.set(rec.id, rec);
+    await this.putOne("playlists", toPlain(rec));
+  }
+
+  async replacePlaylistTrackAt(
+    playlistId: string,
+    position: number,
+    newTrack: Track,
+  ): Promise<void> {
+    const rec =
+      (await this.getOne<PlaylistRecord>("playlists", playlistId)) ??
+      this.memPlaylists.get(playlistId);
+    if (!rec) throw new Error("Playlist not found");
+    if (position < 0 || position >= rec.tracks.length) {
+      throw new Error(`Playlist track at position ${position} not found`);
+    }
+    const plainTrack = toPlain(newTrack);
+    if (rec.tracks.some((t, idx) => idx !== position && t.id === plainTrack.id)) {
+      throw new Error("That track is already in this playlist");
+    }
+    const next = [...rec.tracks];
+    next[position] = plainTrack;
+    rec.tracks = next;
+    rec.updatedAt = nowUnix();
+    this.memPlaylists.set(rec.id, rec);
+    await this.putOne("playlists", toPlain(rec));
   }
 
   async createPlaylist(name: string, description?: string): Promise<Playlist> {
@@ -318,6 +481,9 @@ export class WebDatabase {
         track_count: rec.tracks.length,
         created_at: rec.createdAt,
         updated_at: rec.updatedAt,
+        source_kind: rec.sourceKind,
+        source_id: rec.sourceId,
+        last_synced_at: rec.lastSyncedAt,
       },
       tracks: rec.tracks,
     };
@@ -369,20 +535,72 @@ export class WebDatabase {
   }
 
   async importLibraryJson(json: string): Promise<number> {
-    const parsed = JSON.parse(json) as Partial<LibraryExportPayload>;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(json);
+    } catch {
+      throw new Error("Invalid JSON backup file");
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("Invalid Tunify library backup format");
+    }
+    const parsed = raw as Partial<LibraryExportPayload>;
+    if (
+      parsed.liked_tracks !== undefined &&
+      !Array.isArray(parsed.liked_tracks)
+    ) {
+      throw new Error("Invalid backup: liked_tracks must be an array");
+    }
+    if (parsed.playlists !== undefined && !Array.isArray(parsed.playlists)) {
+      throw new Error("Invalid backup: playlists must be an array");
+    }
+
     let count = 0;
     for (const track of parsed.liked_tracks ?? []) {
-      if (track && typeof track.id === "string") {
+      if (isValidTrack(track)) {
         await this.likeTrack(track);
         count++;
       }
     }
+
+    const existingPlaylists = await this.listPlaylists();
+    const existingById = new Set(existingPlaylists.map((p) => p.id));
+    const existingByName = new Map(
+      existingPlaylists.map((p) => [p.name.trim().toLowerCase(), p.id]),
+    );
+
     for (const detail of parsed.playlists ?? []) {
-      if (!detail?.playlist?.name) continue;
-      const created = await this.createPlaylist(detail.playlist.name, detail.playlist.description);
-      for (const track of detail.tracks ?? []) {
-        if (track && typeof track.id === "string") {
-          await this.addTrackToPlaylist(created.id, track);
+      if (!detail || typeof detail !== "object") continue;
+      const plName = typeof detail.playlist?.name === "string" ? detail.playlist.name.trim() : "";
+      if (!plName) continue;
+      const nameKey = plName.toLowerCase();
+      let targetId: string | undefined;
+      if (typeof detail.playlist?.id === "string" && existingById.has(detail.playlist.id)) {
+        targetId = detail.playlist.id;
+      } else if (existingByName.has(nameKey)) {
+        targetId = existingByName.get(nameKey);
+      } else {
+        const desc =
+          typeof detail.playlist?.description === "string"
+            ? detail.playlist.description
+            : undefined;
+        const created = await this.createPlaylist(plName, desc);
+        if (detail.playlist?.source_kind && detail.playlist?.source_id) {
+          await this.setPlaylistSource(
+            created.id,
+            detail.playlist.source_kind,
+            detail.playlist.source_id,
+            detail.playlist.last_synced_at,
+          );
+        }
+        targetId = created.id;
+        existingById.add(created.id);
+        existingByName.set(nameKey, created.id);
+      }
+      if (!targetId || !Array.isArray(detail.tracks)) continue;
+      for (const track of detail.tracks) {
+        if (isValidTrack(track)) {
+          await this.addTrackToPlaylist(targetId, track);
           count++;
         }
       }
@@ -434,14 +652,54 @@ export class WebDatabase {
     await this.enforceAudioCacheLimit(maxMb, videoId);
   }
 
+  private async scanAudioCacheMeta(): Promise<
+    Array<{ videoId: string; sizeBytes: number; updatedAt: number }>
+  > {
+    const db = await this.openDb();
+    if (!db) {
+      return Array.from(this.memAudio.values()).map((e) => ({
+        videoId: e.videoId,
+        sizeBytes: e.sizeBytes,
+        updatedAt: e.updatedAt,
+      }));
+    }
+    return new Promise((resolve, reject) => {
+      const meta: Array<{ videoId: string; sizeBytes: number; updatedAt: number }> = [];
+      try {
+        const tx = db.transaction("audioCache", "readonly");
+        const req = tx.objectStore("audioCache").openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) {
+            resolve(meta);
+            return;
+          }
+          const val = cursor.value as Partial<CachedAudioEntry> | undefined;
+          if (val && typeof val.videoId === "string") {
+            meta.push({
+              videoId: val.videoId,
+              sizeBytes: typeof val.sizeBytes === "number" ? val.sizeBytes : 0,
+              updatedAt: typeof val.updatedAt === "number" ? val.updatedAt : 0,
+            });
+          }
+          cursor.continue();
+        };
+        req.onerror = () => {
+          reject(req.error ?? new Error("Failed scanning audio cache cursor"));
+        };
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
   private async enforceAudioCacheLimit(maxMb: number, keepVideoId: string): Promise<void> {
     const limitBytes = Math.max(16, maxMb) * 1024 * 1024;
-    const rows = await this.getAll<CachedAudioEntry>("audioCache");
-    const entries = rows ?? Array.from(this.memAudio.values());
+    const entries = await this.scanAudioCacheMeta();
     let total = entries.reduce((sum, e) => sum + e.sizeBytes, 0);
     if (total <= limitBytes) return;
 
-    const sorted = [...entries].sort((a, b) => a.updatedAt - b.updatedAt);
+    const sorted = entries.sort((a, b) => a.updatedAt - b.updatedAt);
     for (const item of sorted) {
       if (total <= limitBytes) break;
       if (item.videoId === keepVideoId) continue;
@@ -452,8 +710,7 @@ export class WebDatabase {
   }
 
   async getAudioCacheStats(): Promise<{ totalBytes: number; count: number }> {
-    const rows = await this.getAll<CachedAudioEntry>("audioCache");
-    const entries = rows ?? Array.from(this.memAudio.values());
+    const entries = await this.scanAudioCacheMeta();
     return {
       totalBytes: entries.reduce((sum, e) => sum + e.sizeBytes, 0),
       count: entries.length,
@@ -465,16 +722,23 @@ export class WebDatabase {
     await this.clearStore("audioCache");
   }
 
-  async loadSettings(): Promise<AppSettings> {
+  async loadSettings(appVersion?: string): Promise<AppSettings> {
     const row =
-      (await this.getOne<{ key: string; value: AppSettings }>("kv", "settings")) ??
-      (this.memKv.get("settings") as { key: string; value: AppSettings } | undefined);
+      (await this.getOne<{ key: string; value: Partial<AppSettings> }>("kv", "settings")) ??
+      (this.memKv.get("settings") as { key: string; value: Partial<AppSettings> } | undefined);
     const keyRow =
       (await this.getOne<{ key: string; value: string }>("kv", "nvidiaApiKey")) ??
       (this.memKv.get("nvidiaApiKey") as { key: string; value: string } | undefined);
+    const fallbackChannel =
+      appVersion !== undefined ? defaultUpdateChannel(appVersion) : DEFAULT_WEB_SETTINGS.update_channel;
     const merged: AppSettings = {
       ...DEFAULT_WEB_SETTINGS,
       ...(row?.value ?? {}),
+      update_channel:
+        row?.value?.update_channel === "beta" || row?.value?.update_channel === "stable"
+          ? row.value.update_channel
+          : fallbackChannel,
+      eq: mergeEqSettings(row?.value?.eq),
       nvidia_api_key_set: Boolean(keyRow?.value),
     };
     return merged;
@@ -490,6 +754,7 @@ export class WebDatabase {
     const saved: AppSettings = toPlain({
       ...DEFAULT_WEB_SETTINGS,
       ...settings,
+      eq: mergeEqSettings(settings.eq),
       nvidia_api_key_set: Boolean(key),
     });
     const rec = { key: "settings", value: saved };

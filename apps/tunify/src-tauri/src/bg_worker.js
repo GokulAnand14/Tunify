@@ -41,6 +41,33 @@
     return parsed;
   }
 
+  function resolveTrustedInterpreterUrl(raw) {
+    if (typeof raw !== "string" || !raw.startsWith("//")) {
+      return null;
+    }
+    try {
+      const parsed = new URL("https:" + raw);
+      if (
+        parsed.protocol !== "https:" ||
+        parsed.username ||
+        parsed.password ||
+        parsed.port
+      ) {
+        return null;
+      }
+      const host = parsed.hostname.toLowerCase();
+      const trusted =
+        host === "www.google.com" ||
+        host === "www.gstatic.com" ||
+        host === "www.youtube.com" ||
+        host.endsWith(".gstatic.com") ||
+        host.endsWith(".youtube.com");
+      return trusted ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  }
+
   async function proxyGetText(targetUrl) {
     const resp = await fetch(PROXY_BASE + "/yt-proxy", {
       method: "POST",
@@ -98,8 +125,12 @@
       bgChallenge.interpreterJavascript &&
       bgChallenge.interpreterJavascript.privateDoNotAccessOrElseSafeScriptWrappedValue;
     if (!vmScript && urlWrapped) {
+      const interpreterUrl = resolveTrustedInterpreterUrl(urlWrapped);
+      if (!interpreterUrl) {
+        throw new Error("Blocked untrusted BotGuard interpreter URL");
+      }
       try {
-        vmScript = await proxyGetText("https:" + urlWrapped);
+        vmScript = await proxyGetText(interpreterUrl);
       } catch (e) {
         throw new Error("fetch gstatic vmScript: " + (e && e.message ? e.message : e));
       }

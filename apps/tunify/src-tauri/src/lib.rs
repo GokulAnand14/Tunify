@@ -1,28 +1,264 @@
 mod media_keys;
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
-use std::path::PathBuf;
+use std::io;
+#[cfg(any(all(windows, not(debug_assertions)), test))]
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use media_keys::{MediaKeyBridge, bind_window_media_keys};
+use serde::Serialize;
 use souvlaki::MediaControlEvent;
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(not(debug_assertions))]
+use tauri_plugin_updater::UpdaterExt;
 use tunify_audio::LocalProxyServer;
 use tunify_audio::desktop::{DesktopPlayer, EngineEvent};
-use tunify_backend::engine::{AUDIO_LEVEL_EVENT, PLAYBACK_EVENT, SABR_REQUIRED_EVENT};
+use tunify_backend::engine::{
+    AUDIO_LEVEL_EVENT, PLAYBACK_EVENT, SABR_REQUIRED_EVENT, SPOTIFY_PROGRESS_EVENT,
+};
 use tunify_backend::{
     AiPlaylistResponse, AudioBackend, AudioLevelPayload, BackendSink, SabrRequiredPayload,
     TunifyEngine, UpdateInfo,
 };
 use tunify_core::{
-    AppSettings, LyricsResult, PlaybackDispatch, PlaybackState, Playlist, PlaylistDetail,
-    SearchSuggestions, SpotifyImportResult, Track, TransparencySnapshot,
+    AppSettings, EqSettings, LyricsResult, PlaybackDispatch, PlaybackState, Playlist,
+    PlaylistDetail, SearchSuggestions, SpotifyImportResult, Track, TransparencySnapshot,
 };
+#[cfg(any(not(debug_assertions), test))]
+use tunify_core::UpdateChannel;
+
+const BG_WORKER_URL: &str = "https://www.youtube.com/robots.txt";
+const BG_READY_INITIAL_TIMEOUT: Duration = Duration::from_secs(7);
+const BG_READY_RETRY_TIMEOUT: Duration = Duration::from_secs(8);
+const BG_MINT_TIMEOUT: Duration = Duration::from_secs(12);
+#[cfg(all(windows, not(debug_assertions)))]
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
 type SharedEngine = Arc<TunifyEngine>;
+type PendingDesktopUpdate = Mutex<Option<(Option<String>, tauri_plugin_updater::Update)>>;
+
+struct SingleInstanceGuard(#[allow(dead_code)] File);
+
+struct ShutdownState {
+    meter_stop: Arc<AtomicBool>,
+    sink: Arc<TauriSink>,
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn acquire_single_instance_lock(data_dir: &Path) -> io::Result<Option<SingleInstanceGuard>> {
+    std::fs::create_dir_all(data_dir)?;
+    let lock_path = data_dir.join("tunify.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(SingleInstanceGuard(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
+}
+
+#[cfg(any(all(windows, not(debug_assertions)), test))]
+struct RotatingFileState {
+    file: File,
+    len: u64,
+    max_bytes: u64,
+}
+
+#[cfg(any(all(windows, not(debug_assertions)), test))]
+#[derive(Clone)]
+struct RotatingFileWriter {
+    state: Arc<Mutex<RotatingFileState>>,
+}
+
+#[cfg(any(all(windows, not(debug_assertions)), test))]
+impl RotatingFileWriter {
+    fn open(path: &Path, max_bytes: u64) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new().create(true).write(true).open(path)?;
+        let len = file.seek(SeekFrom::End(0))?;
+        Ok(Self {
+            state: Arc::new(Mutex::new(RotatingFileState {
+                file,
+                len,
+                max_bytes,
+            })),
+        })
+    }
+}
+
+#[cfg(any(all(windows, not(debug_assertions)), test))]
+struct RotatingFileGuard<'a>(MutexGuard<'a, RotatingFileState>);
+
+#[cfg(any(all(windows, not(debug_assertions)), test))]
+impl Write for RotatingFileGuard<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.0.len.saturating_add(buf.len() as u64) > self.0.max_bytes {
+            self.0.file.set_len(0)?;
+            self.0.file.seek(SeekFrom::Start(0))?;
+            self.0.len = 0;
+        }
+        let written = self.0.file.write(buf)?;
+        self.0.len = self.0.len.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.file.flush()
+    }
+}
+
+#[cfg(any(all(windows, not(debug_assertions)), test))]
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingFileWriter {
+    type Writer = RotatingFileGuard<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RotatingFileGuard(lock_unpoisoned(&self.state))
+    }
+}
+
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        "tunify_app_lib=info,tunify_backend=info,tunify_audio=info,tunify_yt=info".into()
+    });
+
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        let log_path = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("dev.tunify.app")
+            .join("tunify.log");
+        if let Ok(writer) = RotatingFileWriter::open(&log_path, MAX_LOG_BYTES) {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(writer)
+                .try_init();
+            return;
+        }
+    }
+
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopUpdateMetadata {
+    current_version: String,
+    version: String,
+    body: Option<String>,
+    date: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Serialize)]
+#[serde(tag = "event", content = "data")]
+enum DesktopDownloadEvent {
+    #[serde(rename_all = "camelCase")]
+    Started { content_length: Option<u64> },
+    #[serde(rename_all = "camelCase")]
+    Progress { chunk_length: usize },
+    Finished,
+}
+
+#[cfg(any(not(debug_assertions), test))]
+fn is_allowed_manifest_url(raw: &str) -> Result<tauri::Url, String> {
+    let parsed = tauri::Url::parse(raw.trim()).map_err(|e| format!("Invalid update URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Update manifest must use HTTPS".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Update manifest URL must not include credentials".to_string());
+    }
+    if parsed.port().is_some() {
+        return Err("Update manifest URL must not specify a custom port".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match host.as_str() {
+        "github.com" => {
+            if parsed
+                .path()
+                .to_ascii_lowercase()
+                .starts_with("/gokulanand14/tunify/")
+            {
+                Ok(parsed)
+            } else {
+                Err("Untrusted GitHub repository for update manifest".to_string())
+            }
+        }
+        "release-assets.githubusercontent.com" | "objects.githubusercontent.com" => Ok(parsed),
+        _ => Err("Untrusted update manifest host".to_string()),
+    }
+}
+
+#[cfg(any(not(debug_assertions), test))]
+fn format_offset_datetime_rfc3339(
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    offset_seconds: i32,
+) -> String {
+    if offset_seconds == 0 {
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    } else {
+        let sign = if offset_seconds < 0 { '-' } else { '+' };
+        let abs = offset_seconds.unsigned_abs();
+        let off_h = abs / 3600;
+        let off_m = (abs % 3600) / 60;
+        format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{sign}{off_h:02}:{off_m:02}"
+        )
+    }
+}
+
+#[cfg(any(not(debug_assertions), test))]
+fn is_applicable_desktop_update(current: &str, candidate: &str, channel: UpdateChannel) -> bool {
+    if !tunify_backend::updater::is_newer_version(current, candidate) {
+        return false;
+    }
+    let base = candidate.trim().split('+').next().unwrap_or("");
+    if channel == UpdateChannel::Stable && base.contains('-') {
+        return false;
+    }
+    true
+}
+
+#[cfg(not(debug_assertions))]
+async fn resolve_desktop_update(
+    app: &AppHandle,
+    manifest_url: Option<&str>,
+    timeout: Duration,
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    let mut builder = app.updater_builder().timeout(timeout);
+    if let Some(raw) = manifest_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let url = is_allowed_manifest_url(raw)?;
+        builder = builder.endpoints(vec![url]).map_err(|e| e.to_string())?;
+    }
+    let updater = builder.build().map_err(|e| e.to_string())?;
+    updater.check().await.map_err(|e| e.to_string())
+}
 
 struct TauriSink {
     app: AppHandle,
@@ -38,19 +274,20 @@ impl TauriSink {
     }
 
     fn set_media_keys(&self, bridge: Option<MediaKeyBridge>) {
-        *self.media_keys.lock().expect("media_keys mutex poisoned") = bridge;
+        *lock_unpoisoned(&self.media_keys) = bridge;
+    }
+
+    fn shutdown_media_keys(&self) {
+        if let Some(bridge) = lock_unpoisoned(&self.media_keys).take() {
+            bridge.shutdown();
+        }
     }
 }
 
 impl BackendSink for TauriSink {
     fn emit_playback(&self, state: &PlaybackState) {
         let _ = self.app.emit(PLAYBACK_EVENT, state);
-        if let Some(bridge) = self
-            .media_keys
-            .lock()
-            .expect("media_keys mutex poisoned")
-            .as_ref()
-        {
+        if let Some(bridge) = lock_unpoisoned(&self.media_keys).as_ref() {
             bridge.sync(state);
         }
     }
@@ -62,6 +299,10 @@ impl BackendSink for TauriSink {
     fn emit_audio_level(&self, payload: &AudioLevelPayload) {
         let _ = self.app.emit(AUDIO_LEVEL_EVENT, payload);
     }
+
+    fn emit_spotify_progress(&self, payload: &tunify_core::SpotifyImportProgress) {
+        let _ = self.app.emit(SPOTIFY_PROGRESS_EVENT, payload);
+    }
 }
 
 struct DesktopAudioBackend {
@@ -69,6 +310,7 @@ struct DesktopAudioBackend {
     player: DesktopPlayer,
     proxy: Mutex<Option<LocalProxyServer>>,
     bg_req_seq: AtomicU64,
+    bg_needs_reload: AtomicBool,
 }
 
 impl DesktopAudioBackend {
@@ -78,11 +320,12 @@ impl DesktopAudioBackend {
             player,
             proxy: Mutex::new(None),
             bg_req_seq: AtomicU64::new(0),
+            bg_needs_reload: AtomicBool::new(false),
         }
     }
 
     fn set_proxy(&self, proxy: LocalProxyServer) {
-        *self.proxy.lock().expect("proxy mutex poisoned") = Some(proxy);
+        *lock_unpoisoned(&self.proxy) = Some(proxy);
     }
 }
 
@@ -135,6 +378,10 @@ impl AudioBackend for DesktopAudioBackend {
         self.player.set_volume(volume);
     }
 
+    fn set_eq(&self, eq: &EqSettings) {
+        self.player.set_eq(eq.clone());
+    }
+
     fn position_secs(&self) -> f64 {
         self.player.position_secs()
     }
@@ -144,19 +391,35 @@ impl AudioBackend for DesktopAudioBackend {
         video_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(async move {
-            let proxy = self
-                .proxy
-                .lock()
-                .expect("proxy mutex poisoned")
+            let proxy = lock_unpoisoned(&self.proxy)
                 .clone()
                 .ok_or_else(|| "Proxy server unavailable".to_string())?;
 
-            if proxy.wait_bg_ready(Duration::from_secs(18)).await.is_err() {
+            if proxy.wait_bg_ready(BG_READY_INITIAL_TIMEOUT).await.is_ok() {
+                self.bg_needs_reload.store(false, Ordering::Relaxed);
+            } else {
                 proxy.reset_bg_ready();
                 if let Some(win) = self.app.get_webview_window("tunify-bg") {
-                    let _ = win.eval("window.__tunifyReinit && window.__tunifyReinit()");
+                    let force_navigate = self.bg_needs_reload.swap(false, Ordering::Relaxed);
+                    let eval_failed = if force_navigate {
+                        true
+                    } else {
+                        win.eval(
+                            "if (typeof window.__tunifyReinit === 'function') { window.__tunifyReinit(); } else { window.location.replace('https://www.youtube.com/robots.txt'); }",
+                        )
+                        .is_err()
+                    };
+                    if eval_failed {
+                        if let Ok(bg_url) = BG_WORKER_URL.parse::<tauri::Url>() {
+                            if let Err(err) = win.navigate(bg_url) {
+                                tracing::warn!(error = %err, "failed to re-navigate tunify-bg");
+                            }
+                        }
+                    }
+                    self.bg_needs_reload.store(true, Ordering::Relaxed);
                 }
-                proxy.wait_bg_ready(Duration::from_secs(18)).await?;
+                proxy.wait_bg_ready(BG_READY_RETRY_TIMEOUT).await?;
+                self.bg_needs_reload.store(false, Ordering::Relaxed);
             }
 
             let Some(bg_win) = self.app.get_webview_window("tunify-bg") else {
@@ -175,7 +438,7 @@ impl AudioBackend for DesktopAudioBackend {
                 return Err(format!("Failed to invoke BotGuard helper: {err}"));
             }
 
-            match tokio::time::timeout(Duration::from_secs(12), rx).await {
+            match tokio::time::timeout(BG_MINT_TIMEOUT, rx).await {
                 Ok(Ok(res)) => res,
                 Ok(Err(_)) => {
                     proxy.drop_bg_mint(&req_id);
@@ -262,6 +525,25 @@ async fn import_spotify_playlist(
     state
         .import_spotify_playlist(url_or_id, playlist_name)
         .await
+}
+
+#[tauri::command]
+async fn import_spotify_csv(
+    state: State<'_, SharedEngine>,
+    csv_content: String,
+    playlist_name: Option<String>,
+) -> Result<SpotifyImportResult, String> {
+    state
+        .import_spotify_csv(csv_content, playlist_name)
+        .await
+}
+
+#[tauri::command]
+async fn sync_spotify_playlist(
+    state: State<'_, SharedEngine>,
+    playlist_id: String,
+) -> Result<SpotifyImportResult, String> {
+    state.sync_spotify_playlist(playlist_id).await
 }
 
 #[tauri::command]
@@ -384,18 +666,6 @@ async fn get_playback_state(state: State<'_, SharedEngine>) -> Result<PlaybackSt
 }
 
 #[tauri::command]
-async fn mobile_sync_audio(
-    state: State<'_, SharedEngine>,
-    position_secs: Option<f64>,
-    duration_secs: Option<f64>,
-    ended: Option<bool>,
-) -> Result<PlaybackState, String> {
-    state
-        .mobile_sync_audio(position_secs, duration_secs, ended)
-        .await
-}
-
-#[tauri::command]
 async fn toggle_like(state: State<'_, SharedEngine>, track: Track) -> Result<bool, String> {
     state.toggle_like(track).await
 }
@@ -460,6 +730,18 @@ async fn remove_track_from_playlist(
 ) -> Result<(), String> {
     state
         .remove_track_from_playlist(playlist_id, position)
+        .await
+}
+
+#[tauri::command]
+async fn replace_playlist_track(
+    state: State<'_, SharedEngine>,
+    playlist_id: String,
+    position: usize,
+    track: Track,
+) -> Result<PlaylistDetail, String> {
+    state
+        .replace_playlist_track(playlist_id, position, track)
         .await
 }
 
@@ -583,16 +865,135 @@ async fn check_for_update(state: State<'_, SharedEngine>) -> Result<UpdateInfo, 
     state.check_for_update().await
 }
 
-pub fn run() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "tunify_app_lib=info,tunify_backend=info,tunify_audio=info,tunify_yt=info".into()
-            }),
-        )
-        .try_init();
+#[tauri::command]
+async fn desktop_check_update(
+    app: AppHandle,
+    engine: State<'_, SharedEngine>,
+    pending: State<'_, PendingDesktopUpdate>,
+    manifest_url: Option<String>,
+) -> Result<Option<DesktopUpdateMetadata>, String> {
+    *lock_unpoisoned(&pending) = None;
+    #[cfg(debug_assertions)]
+    {
+        let _ = (app, engine, manifest_url);
+        tracing::info!("skipping desktop_check_update in debug build");
+        return Ok(None);
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let normalized = manifest_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(update) =
+            resolve_desktop_update(&app, normalized.as_deref(), Duration::from_secs(15)).await?
+        else {
+            return Ok(None);
+        };
 
-    tauri::Builder::default()
+        let channel = engine.get_settings().await?.update_channel;
+        if !is_applicable_desktop_update(&update.current_version, &update.version, channel) {
+            tracing::info!(
+                current = %update.current_version,
+                candidate = %update.version,
+                ?channel,
+                "ignoring non-applicable desktop update manifest"
+            );
+            return Ok(None);
+        }
+
+        let meta = DesktopUpdateMetadata {
+            current_version: update.current_version.clone(),
+            version: update.version.clone(),
+            body: update.body.clone(),
+            date: update.date.map(|d| {
+                format_offset_datetime_rfc3339(
+                    d.year(),
+                    d.month() as u8,
+                    d.day(),
+                    d.hour(),
+                    d.minute(),
+                    d.second(),
+                    d.offset().whole_seconds(),
+                )
+            }),
+        };
+        *lock_unpoisoned(&pending) = Some((normalized, update));
+        Ok(Some(meta))
+    }
+}
+
+#[tauri::command]
+async fn desktop_install_update(
+    app: AppHandle,
+    engine: State<'_, SharedEngine>,
+    pending: State<'_, PendingDesktopUpdate>,
+    on_event: Channel<DesktopDownloadEvent>,
+    manifest_url: Option<String>,
+) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    {
+        let _ = (app, engine, pending, on_event, manifest_url);
+        return Err("In-app auto-update is disabled in development builds.".to_string());
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let normalized = manifest_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let cached = {
+            let mut guard = lock_unpoisoned(&pending);
+            match guard.take() {
+                Some((cached_url, update)) if cached_url == normalized => Some(update),
+                _ => None,
+            }
+        };
+
+        let mut update = match cached {
+            Some(u) => u,
+            None => {
+                let fresh =
+                    resolve_desktop_update(&app, normalized.as_deref(), Duration::from_secs(15))
+                        .await?
+                        .ok_or_else(|| {
+                            "No installable update was found for this platform.".to_string()
+                        })?;
+                let channel = engine.get_settings().await?.update_channel;
+                if !is_applicable_desktop_update(&fresh.current_version, &fresh.version, channel) {
+                    return Err("Update is not applicable for the current version or channel.".to_string());
+                }
+                fresh
+            }
+        };
+        update.timeout = Some(Duration::from_secs(180));
+
+        let mut first_chunk = true;
+        let res = update
+            .download_and_install(
+                |chunk_length, content_length| {
+                    if first_chunk {
+                        first_chunk = false;
+                        let _ = on_event.send(DesktopDownloadEvent::Started { content_length });
+                    }
+                    let _ = on_event.send(DesktopDownloadEvent::Progress { chunk_length });
+                },
+                || {
+                    let _ = on_event.send(DesktopDownloadEvent::Finished);
+                },
+            )
+            .await;
+
+        if let Err(err) = res {
+            return Err(err.to_string());
+        }
+        Ok(())
+    }
+}
+
+pub fn run() {
+    init_logging();
+
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -603,6 +1004,10 @@ pub fn run() {
                     tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
                 )
             {
+                if let Some(shutdown) = window.app_handle().try_state::<ShutdownState>() {
+                    shutdown.meter_stop.store(true, Ordering::Relaxed);
+                    shutdown.sink.shutdown_media_keys();
+                }
                 if let Some(bg) = window.app_handle().get_webview_window("tunify-bg") {
                     let _ = bg.destroy();
                 }
@@ -613,6 +1018,19 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             let cache_dir = app.path().app_cache_dir()?;
 
+            match acquire_single_instance_lock(&data_dir) {
+                Ok(Some(guard)) => {
+                    app.manage(guard);
+                }
+                Ok(None) => {
+                    tracing::warn!("Another Tunify instance is already running; exiting");
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to acquire single-instance lock; continuing");
+                }
+            }
+
             let (engine_tx, mut engine_rx) = tokio::sync::mpsc::unbounded_channel::<EngineEvent>();
             let player = DesktopPlayer::spawn(move |ev| {
                 let _ = engine_tx.send(ev);
@@ -621,6 +1039,7 @@ pub fn run() {
 
             let audio_backend = Arc::new(DesktopAudioBackend::new(app_handle.clone(), player));
             let sink = Arc::new(TauriSink::new(app_handle.clone()));
+            let meter_stop = Arc::new(AtomicBool::new(false));
 
             let engine = tauri::async_runtime::block_on(TunifyEngine::initialize(
                 &data_dir,
@@ -661,17 +1080,23 @@ pub fn run() {
 
             {
                 let meter_sink = sink.clone();
+                let meter_stop_flag = meter_stop.clone();
                 tauri::async_runtime::spawn(async move {
                     let mut interval = tokio::time::interval(Duration::from_millis(33));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     let mut was_active = false;
                     loop {
                         interval.tick().await;
+                        if meter_stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
                         if meter_player.is_playing() {
                             let lvl = meter_player.audio_level();
                             meter_sink.emit_audio_level(&AudioLevelPayload {
                                 level: lvl.level,
                                 bass: lvl.bass,
                                 peak: lvl.peak,
+                                bands: lvl.bands.to_vec(),
                             });
                             was_active = true;
                         } else if was_active {
@@ -679,6 +1104,7 @@ pub fn run() {
                                 level: 0.0,
                                 bass: 0.0,
                                 peak: 0.0,
+                                bands: Vec::new(),
                             });
                             was_active = false;
                         }
@@ -693,8 +1119,8 @@ pub fn run() {
             {
                 let bg_js = include_str!("bg_worker.js")
                     .replace("__TUNIFY_PROXY_BASE__", &engine.get_proxy_base_url());
-                let bg_eval_once = Arc::new(AtomicBool::new(false));
-                let bg_url: tauri::Url = "https://www.youtube.com/robots.txt".parse()?;
+                let bg_injected = Arc::new(AtomicBool::new(false));
+                let bg_url: tauri::Url = BG_WORKER_URL.parse()?;
                 let _bg_win = tauri::WebviewWindowBuilder::new(
                     &app_handle,
                     "tunify-bg",
@@ -706,18 +1132,28 @@ pub fn run() {
                 .focused(false)
                 .on_page_load(move |window, payload| {
                     tracing::info!(event = ?payload.event(), url = %payload.url(), "tunify-bg page load");
-                    if payload.event() == tauri::webview::PageLoadEvent::Finished
-                        && !bg_eval_once.swap(true, Ordering::SeqCst)
-                    {
-                        if let Err(err) = window.eval(&bg_js) {
-                            tracing::error!(error = %err, "failed to eval bg_worker.js");
+                    match payload.event() {
+                        tauri::webview::PageLoadEvent::Started => {
+                            bg_injected.store(false, Ordering::SeqCst);
+                        }
+                        tauri::webview::PageLoadEvent::Finished => {
+                            if payload.url().host_str() == Some("www.youtube.com")
+                                && !bg_injected.swap(true, Ordering::SeqCst)
+                            {
+                                if let Err(err) = window.eval(&bg_js) {
+                                    bg_injected.store(false, Ordering::SeqCst);
+                                    tracing::error!(error = %err, "failed to eval bg_worker.js");
+                                }
+                            }
                         }
                     }
                 })
                 .build()?;
             }
 
+            app.manage(ShutdownState { meter_stop, sink });
             app.manage(engine);
+            app.manage(PendingDesktopUpdate::new(None));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -731,6 +1167,8 @@ pub fn run() {
             get_track_radio,
             import_youtube_playlist,
             import_spotify_playlist,
+            import_spotify_csv,
+            sync_spotify_playlist,
             play_track,
             replace_queue_preserving_current,
             commit_ingested_track,
@@ -748,7 +1186,6 @@ pub fn run() {
             clear_queue,
             get_playback_state,
             set_incognito_mode,
-            mobile_sync_audio,
             toggle_like,
             list_liked_tracks,
             list_history,
@@ -758,6 +1195,7 @@ pub fn run() {
             get_playlist_detail,
             add_track_to_playlist,
             remove_track_from_playlist,
+            replace_playlist_track,
             export_library_json,
             import_library_json,
             fetch_lyrics,
@@ -775,7 +1213,121 @@ pub fn run() {
             ai_analyze_lyrics,
             get_app_version,
             check_for_update,
+            desktop_check_update,
+            desktop_install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Tunify");
+        .run(tauri::generate_context!());
+
+    if let Err(err) = result {
+        tracing::error!(error = %err, "error while running Tunify");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_url_allows_only_exact_trusted_https_origins() {
+        assert!(is_allowed_manifest_url(
+            "https://github.com/GokulAnand14/Tunify/releases/latest/download/latest.json"
+        )
+        .is_ok());
+        assert!(is_allowed_manifest_url(
+            "https://github.com/gokulanand14/tunify/releases/download/v1.5.0/latest.json"
+        )
+        .is_ok());
+        assert!(is_allowed_manifest_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/123/latest.json"
+        )
+        .is_ok());
+        assert!(is_allowed_manifest_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123/latest.json"
+        )
+        .is_ok());
+
+        // Untrusted repo, path traversal, and subdomain wildcards
+        assert!(is_allowed_manifest_url(
+            "https://github.com/attacker/tunify/releases/latest/download/latest.json"
+        )
+        .is_err());
+        assert!(is_allowed_manifest_url(
+            "https://github.com/GokulAnand14/Tunify/../attacker/repo/releases/latest.json"
+        )
+        .is_err());
+        assert!(is_allowed_manifest_url(
+            "https://evil.github.com/GokulAnand14/Tunify/releases/latest.json"
+        )
+        .is_err());
+        assert!(is_allowed_manifest_url("https://evil.githubusercontent.com/latest.json").is_err());
+
+        // Non-HTTPS, userinfo, and custom ports
+        assert!(is_allowed_manifest_url(
+            "http://github.com/GokulAnand14/Tunify/releases/latest/download/latest.json"
+        )
+        .is_err());
+        assert!(is_allowed_manifest_url(
+            "https://user:pass@github.com/GokulAnand14/Tunify/releases/latest.json"
+        )
+        .is_err());
+        assert!(is_allowed_manifest_url(
+            "https://user@release-assets.githubusercontent.com/latest.json"
+        )
+        .is_err());
+        assert!(is_allowed_manifest_url(
+            "https://github.com:8443/GokulAnand14/Tunify/releases/latest.json"
+        )
+        .is_err());
+        assert!(is_allowed_manifest_url(
+            "https://objects.githubusercontent.com:444/latest.json"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn desktop_update_applicability_checks_downgrade_and_channel() {
+        assert!(is_applicable_desktop_update("1.5.0", "1.5.1", UpdateChannel::Stable));
+        assert!(!is_applicable_desktop_update("1.5.0", "1.5.0", UpdateChannel::Stable));
+        assert!(!is_applicable_desktop_update("1.5.0", "1.4.9", UpdateChannel::Beta));
+        assert!(!is_applicable_desktop_update("1.5.0", "1.6.0-beta.1", UpdateChannel::Stable));
+        assert!(is_applicable_desktop_update("1.5.0", "1.6.0-beta.1", UpdateChannel::Beta));
+        assert!(is_applicable_desktop_update("1.5.0", "1.6.0+build-1", UpdateChannel::Stable));
+    }
+
+    #[test]
+    fn formats_offset_datetime_as_rfc3339() {
+        assert_eq!(
+            format_offset_datetime_rfc3339(2026, 12, 3, 12, 5, 9, 0),
+            "2026-12-03T12:05:09Z"
+        );
+        assert_eq!(
+            format_offset_datetime_rfc3339(2026, 12, 3, 17, 35, 9, 5 * 3600 + 30 * 60),
+            "2026-12-03T17:35:09+05:30"
+        );
+        assert_eq!(
+            format_offset_datetime_rfc3339(2026, 12, 3, 7, 5, 9, -5 * 3600),
+            "2026-12-03T07:05:09-05:00"
+        );
+    }
+
+    #[test]
+    fn rotating_file_writer_truncates_when_limit_exceeded() {
+        let dir = std::env::temp_dir().join(format!("tunify-log-test-{}", std::process::id()));
+        let path = dir.join("tunify.log");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let writer = RotatingFileWriter::open(&path, 16).unwrap();
+        {
+            use tracing_subscriber::fmt::MakeWriter;
+            let mut w = writer.make_writer();
+            w.write_all(b"0123456789").unwrap();
+            w.write_all(b"abcdefgh").unwrap();
+            w.flush().unwrap();
+        }
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content, "abcdefgh");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

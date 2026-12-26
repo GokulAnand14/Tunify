@@ -98,6 +98,7 @@
   aria-label="Lyrics panel"
   bind:this={panelEl}
   ontouchstart={handleUserScrollInteraction}
+  onpointerdown={handleUserScrollInteraction}
   onwheel={handleUserScrollInteraction}
 >
   {#if !track}
@@ -182,6 +183,7 @@
             class="line"
             class:current={i === activeIndex}
             class:past={i < activeIndex}
+            aria-current={i === activeIndex ? "true" : undefined}
             data-line-idx={i}
             onclick={() => onSeek(line.time_secs)}
           >

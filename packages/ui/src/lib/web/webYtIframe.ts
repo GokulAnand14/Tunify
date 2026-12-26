@@ -159,7 +159,6 @@ export class WebYtIframePlayer {
               controls: 0,
               disablekb: 1,
               fs: 0,
-              modestbranding: 1,
               playsinline: 1,
               rel: 0,
               origin: window.location.origin,
@@ -287,6 +286,21 @@ export class WebYtIframePlayer {
     }
   }
 
+  destroy(): void {
+    this.stop();
+    try {
+      this.player?.destroy();
+    } catch {
+      // ignore unready destroy
+    }
+    this.player = null;
+    this.readyPromise = null;
+    if (this.containerEl) {
+      this.containerEl.remove();
+      this.containerEl = null;
+    }
+  }
+
   seek(positionSecs: number): void {
     if (!this.active || !this.player) return;
     this.player.seekTo(Math.max(0, positionSecs), true);
@@ -314,6 +328,7 @@ export class WebYtIframePlayer {
     // Cross-origin iframe cannot expose PCM samples; emit a gentle cadence pulse while active.
     this.levelTimer = setInterval(() => {
       if (!this.active || !this.playing) return;
+      if (typeof document !== "undefined" && document.hidden) return;
       this.phase += 0.35;
       const level = 0.24 + 0.14 * Math.abs(Math.sin(this.phase));
       const bass = 0.28 + 0.18 * Math.abs(Math.sin(this.phase * 0.7));

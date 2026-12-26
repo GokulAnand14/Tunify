@@ -27,6 +27,21 @@ function webProxyMiddlewarePlugin(): Plugin {
 export default defineConfig({
   plugins: [svelte(), webProxyMiddlewarePlugin()],
   clearScreen: false,
+  build: {
+    target: "es2022",
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (id.includes("youtubei.js")) return "vendor-yt";
+          if (id.includes("googlevideo") || id.includes("bgutils-js")) return "vendor-sabr";
+          if (id.includes("lucide-svelte")) return "vendor-icons";
+          if (id.includes("svelte")) return "vendor-svelte";
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,

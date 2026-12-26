@@ -13,13 +13,22 @@
     Play,
     Plus,
     Radio,
+    RefreshCw,
     Search,
     Shuffle,
     Trash2,
+    Upload,
     X,
   } from "lucide-svelte";
-  import type { Playlist, PlaylistDetail, SpotifyImportResult, Track } from "@tunify/shared-types";
+  import type {
+    Playlist,
+    PlaylistDetail,
+    SpotifyImportProgress,
+    SpotifyImportResult,
+    Track,
+  } from "@tunify/shared-types";
   import { formatArtists, formatDuration } from "../format";
+  import { isTouchLayout } from "../platform";
   import ConfirmDangerDialog from "./ConfirmDangerDialog.svelte";
   import TrackArtwork from "./TrackArtwork.svelte";
 
@@ -36,10 +45,24 @@
     libraryBusy?: boolean;
     loading?: boolean;
     spotifyImportReport?: SpotifyImportResult | null;
+    spotifyImportProgress?: SpotifyImportProgress | null;
     onChangeFilter: (f: CrateFilter) => void;
     onSelectPlaylist: (playlistId: string) => void;
     onCreatePlaylist: (name: string) => Promise<void> | void;
     onImportPlaylist: (urlOrId: string) => Promise<boolean>;
+    onImportSpotifyCsv?: (csvContent: string, playlistName?: string) => Promise<boolean>;
+    onSyncSpotifyPlaylist?: (playlistId: string) => Promise<void> | void;
+    onReplacePlaylistTrack?: (
+      playlistId: string,
+      position: number,
+      track: Track,
+    ) => Promise<boolean>;
+    onAddSkippedSpotifyTrack?: (
+      playlistId: string,
+      track: Track,
+      sourceTitle: string,
+    ) => Promise<boolean>;
+    onSearchMatchCandidates?: (query: string) => Promise<Track[]>;
     onDismissSpotifyReport?: () => void;
     onDeletePlaylist: (playlistId: string) => Promise<void> | void;
     onRemovePlaylistTrack: (playlistId: string, index: number) => Promise<void> | void;
@@ -66,10 +89,16 @@
     libraryBusy = false,
     loading = false,
     spotifyImportReport = null,
+    spotifyImportProgress = null,
     onChangeFilter,
     onSelectPlaylist,
     onCreatePlaylist,
     onImportPlaylist,
+    onImportSpotifyCsv,
+    onSyncSpotifyPlaylist,
+    onReplacePlaylistTrack,
+    onAddSkippedSpotifyTrack,
+    onSearchMatchCandidates,
     onDismissSpotifyReport,
     onDeletePlaylist,
     onRemovePlaylistTrack,
@@ -89,6 +118,12 @@
   let importUrl = $state("");
   let trackFilter = $state("");
   let showAllSkipped = $state(false);
+  let reviewOpen = $state(false);
+  let reviewAllMatches = $state(false);
+  let csvInputEl = $state<HTMLInputElement | null>(null);
+  let activeLookupKey = $state<string | null>(null);
+  let lookupBusy = $state(false);
+  let lookupResults = $state<Track[]>([]);
   let deleteTarget = $state<Playlist | null>(null);
   let deletingBusy = $state(false);
   let railEl = $state<HTMLDivElement | null>(null);
@@ -97,6 +132,9 @@
     const trimmed = raw.trim().toLowerCase();
     return (
       trimmed.startsWith("spotify:playlist:") ||
+      trimmed.startsWith("spotify:album:") ||
+      trimmed.startsWith("spotify:track:") ||
+      trimmed.startsWith("spotify:artist:") ||
       trimmed.includes("open.spotify.com/") ||
       trimmed.includes("play.spotify.com/") ||
       trimmed.includes("spotify.link/") ||
@@ -105,6 +143,75 @@
   }
 
   let isSpotifyInput = $derived(isSpotifyUrl(importUrl));
+
+  let canSyncSelected = $derived.by(() => {
+    const pl = selectedPlaylist?.playlist;
+    if (!pl?.source_kind || !pl.source_id) return false;
+    return (
+      pl.source_kind === "spotify_playlist" ||
+      pl.source_kind === "spotify_album" ||
+      pl.source_kind === "spotify_artist"
+    );
+  });
+
+  let progressPercent = $derived.by(() => {
+    if (!spotifyImportProgress || spotifyImportProgress.total <= 0) return 0;
+    return Math.min(
+      100,
+      Math.round((spotifyImportProgress.completed / spotifyImportProgress.total) * 100),
+    );
+  });
+
+  let visibleMatches = $derived.by(() => {
+    const list = spotifyImportReport?.matches ?? [];
+    if (reviewAllMatches) return list;
+    return list.filter((m) => m.confidence === "low" || m.confidence === "medium");
+  });
+
+  function formatLastSynced(unixSecs?: number): string {
+    if (!unixSecs) return "";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
+    if (diff < 60) return "just now";
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    return `${Math.floor(diff / 86400)}d ago`;
+  }
+
+  async function handleCsvFileSelected(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file || !onImportSpotifyCsv || libraryBusy) return;
+    if (file.size > 10 * 1024 * 1024) return;
+    const text = await file.text();
+    const baseName = file.name.replace(/\.csv$/i, "").trim() || undefined;
+    const ok = await onImportSpotifyCsv(text, baseName);
+    if (ok) {
+      manageOpen = false;
+    }
+  }
+
+  async function runMatchLookup(key: string, query: string) {
+    if (!onSearchMatchCandidates) return;
+    if (activeLookupKey === key) {
+      activeLookupKey = null;
+      lookupResults = [];
+      return;
+    }
+    activeLookupKey = key;
+    lookupBusy = true;
+    lookupResults = [];
+    try {
+      const hits = await onSearchMatchCandidates(query);
+      if (activeLookupKey === key) {
+        lookupResults = hits.slice(0, 5);
+      }
+    } catch {
+      if (activeLookupKey === key) lookupResults = [];
+    } finally {
+      if (activeLookupKey === key) lookupBusy = false;
+    }
+  }
 
   $effect(() => {
     if (isSpotifyInput && manageTab === "youtube") {
@@ -123,6 +230,10 @@
   $effect(() => {
     void spotifyImportReport?.detail.playlist.id;
     showAllSkipped = false;
+    reviewOpen = false;
+    reviewAllMatches = false;
+    activeLookupKey = null;
+    lookupResults = [];
   });
 
   let filteredTracks = $derived.by(() => {
@@ -264,6 +375,8 @@
       <div class="filter-strip" role="tablist" aria-label="Library collections">
         <button
           type="button"
+          role="tab"
+          aria-selected={filter === "playlists"}
           class:active={filter === "playlists"}
           onclick={() => onChangeFilter("playlists")}
         >
@@ -271,6 +384,8 @@
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={filter === "liked"}
           class:active={filter === "liked"}
           onclick={() => onChangeFilter("liked")}
         >
@@ -278,6 +393,8 @@
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={filter === "history"}
           class:active={filter === "history"}
           onclick={() => onChangeFilter("history")}
         >
@@ -352,6 +469,8 @@
       <div class="drawer-tabs" role="tablist" aria-label="Create or import playlist">
         <button
           type="button"
+          role="tab"
+          aria-selected={manageTab === "create"}
           class:active={manageTab === "create"}
           onclick={() => (manageTab = "create")}
         >
@@ -359,6 +478,8 @@
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={manageTab === "youtube"}
           class:active={manageTab === "youtube"}
           onclick={() => (manageTab = "youtube")}
         >
@@ -366,6 +487,8 @@
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={manageTab === "spotify"}
           class:active={manageTab === "spotify"}
           onclick={() => (manageTab = "spotify")}
         >
@@ -402,7 +525,7 @@
           <input
             type="text"
             placeholder={manageTab === "spotify"
-              ? "Paste public Spotify playlist URL (open.spotify.com/playlist/...)..."
+              ? "Paste Spotify playlist, album, track, or artist URL..."
               : "Paste YouTube / YouTube Music playlist URL or ID..."}
             bind:value={importUrl}
             disabled={libraryBusy}
@@ -421,22 +544,61 @@
         </form>
 
         {#if manageTab === "spotify" || isSpotifyInput}
+          <div class="csv-import-row">
+            <input
+              bind:this={csvInputEl}
+              type="file"
+              accept=".csv,text/csv"
+              class="sr-file-input"
+              onchange={handleCsvFileSelected}
+            />
+            <button
+              type="button"
+              class="btn-ghost"
+              disabled={libraryBusy || !onImportSpotifyCsv}
+              onclick={() => csvInputEl?.click()}
+            >
+              <Upload size={13} />
+              <span>Import CSV (&gt;100 tracks)</span>
+            </button>
+            <span class="csv-hint">Supports Exportify &amp; Spotify CSV exports (up to 5,000 tracks)</span>
+          </div>
+
           <div class="info-box import-limits-note warn">
             <span class="info-box-icon" aria-hidden="true">
               <Info size={14} />
             </span>
             <div class="info-box-body">
-              <span class="info-box-title">Spotify playlist import limits</span>
+              <span class="info-box-title">
+                {libraryBusy ? "Importing from Spotify" : "Spotify import notes"}
+              </span>
               {#if libraryBusy}
-                <p class="info-box-copy mono">
-                  Fetching public playlist and matching tracks on YouTube Music (10–25s)...
-                </p>
+                <div class="sp-progress-wrap">
+                  <p class="info-box-copy mono">
+                    {#if spotifyImportProgress?.phase === "matching"}
+                      Matching {spotifyImportProgress.completed}/{spotifyImportProgress.total}
+                      {#if spotifyImportProgress.label}
+                        · {spotifyImportProgress.label}
+                      {/if}
+                    {:else if spotifyImportProgress?.phase === "saving"}
+                      Saving matched playlist...
+                    {:else}
+                      Fetching Spotify metadata...
+                    {/if}
+                  </p>
+                  <div class="sp-progress-bar">
+                    <span
+                      class="sp-progress-fill"
+                      style={`width: ${progressPercent}%`}
+                    ></span>
+                  </div>
+                </div>
               {:else}
                 <ul class="limits-list">
-                  <li><strong>Public playlists only</strong> — private playlists and Liked Songs cannot be read without login.</li>
-                  <li><strong>100-track cap</strong> — Spotify’s public embed page exposes up to the first 100 tracks.</li>
-                  <li><strong>YouTube Music playback</strong> — tracks are matched by title, artist, and duration (not Spotify audio), so rare tracks may differ or be skipped.</li>
-                  <li><strong>Search time</strong> — each track is matched individually, so larger playlists take ~10–25 seconds.</li>
+                  <li><strong>Playlists, albums, tracks &amp; artists</strong> — paste any public Spotify share URL, URI, or short link.</li>
+                  <li><strong>100-track embed cap</strong> — public playlist embeds expose the first 100 tracks; use <strong>Import CSV</strong> for larger playlists.</li>
+                  <li><strong>YouTube Music playback</strong> — matched by title, artist, and duration; review or swap any match after import.</li>
+                  <li><strong>Linked re-sync</strong> — imported playlists, albums, and artist top tracks can be re-synced anytime.</li>
                 </ul>
               {/if}
             </div>
@@ -446,9 +608,38 @@
     </div>
   {/if}
 
+  {#if !manageOpen && libraryBusy && spotifyImportProgress}
+    <div class="info-box import-report" role="status">
+      <span class="info-box-icon" aria-hidden="true">
+        <RefreshCw size={14} class="spin" />
+      </span>
+      <div class="info-box-body">
+        <div class="sp-progress-wrap">
+          <p class="info-box-copy mono">
+            {#if spotifyImportProgress.phase === "matching"}
+              Syncing {spotifyImportProgress.completed}/{spotifyImportProgress.total}
+              {#if spotifyImportProgress.label}
+                · {spotifyImportProgress.label}
+              {/if}
+            {:else if spotifyImportProgress.phase === "saving"}
+              Updating playlist...
+            {:else}
+              Fetching Spotify metadata...
+            {/if}
+          </p>
+          <div class="sp-progress-bar">
+            <span class="sp-progress-fill" style={`width: ${progressPercent}%`}></span>
+          </div>
+        </div>
+      </div>
+    </div>
+  {/if}
+
   {#if spotifyImportReport}
     {@const hasWarnings =
-      spotifyImportReport.truncated_at_limit || spotifyImportReport.skipped_tracks.length > 0}
+      spotifyImportReport.truncated_at_limit ||
+      spotifyImportReport.skipped_tracks.length > 0 ||
+      (spotifyImportReport.low_confidence_count ?? 0) > 0}
     <div class={`info-box import-report ${hasWarnings ? "warn" : "ok"}`} role="status">
       <span class="info-box-icon" aria-hidden="true">
         {#if hasWarnings}
@@ -463,16 +654,138 @@
             Imported <strong>{spotifyImportReport.detail.playlist.name}</strong>: matched
             <span class="mono">{spotifyImportReport.matched_count}/{spotifyImportReport.source_total}</span>
             Spotify tracks via YouTube Music.
+            {#if (spotifyImportReport.low_confidence_count ?? 0) > 0}
+              <span class="low-conf-chip mono">
+                {spotifyImportReport.low_confidence_count} low-conf
+              </span>
+            {/if}
           </span>
+          {#if (spotifyImportReport.matches?.length ?? 0) > 0}
+            <button
+              type="button"
+              class="skipped-toggle"
+              onclick={() => (reviewOpen = !reviewOpen)}
+            >
+              {reviewOpen ? "Hide match review" : "Review / swap matches"}
+            </button>
+          {/if}
         </div>
 
         {#if spotifyImportReport.truncated_at_limit}
           <p class="report-warn">
-            Note: Spotify’s public page caps playlists at 100 tracks — any tracks after #100 were not included.
+            Note: {spotifyImportReport.entity_kind === "csv"
+              ? "CSV imports are capped at 5,000 tracks."
+              : "Spotify’s public embed caps playlists at 100 tracks — use Import CSV for larger playlists."}
           </p>
         {/if}
 
+        {#if reviewOpen && spotifyImportReport.matches && spotifyImportReport.matches.length > 0}
+          <div class="review-panel">
+            <div class="review-toolbar">
+              <span class="mono review-count">
+                Showing {visibleMatches.length} of {spotifyImportReport.matches.length} matches
+              </span>
+              <button
+                type="button"
+                class="skipped-toggle"
+                onclick={() => (reviewAllMatches = !reviewAllMatches)}
+              >
+                {reviewAllMatches ? "Only medium/low" : "Show all matches"}
+              </button>
+            </div>
+            {#if visibleMatches.length === 0}
+              <p class="review-empty">All tracks matched with high confidence. Switch to "Show all matches" to swap any track.</p>
+            {:else}
+              <div class="review-list">
+                {#each visibleMatches as entry (`rev-${entry.position}-${entry.matched_track.id}`)}
+                  {@const lookupKey = `match-${entry.position}`}
+                  <div class="review-row">
+                    <div class="review-row-head">
+                      <div class="review-copy">
+                        <span class={`conf-pill mono ${entry.confidence}`}>
+                          {entry.confidence.toUpperCase()} · {entry.score}
+                        </span>
+                        <span class="review-source">
+                          {entry.source_title}
+                          {#if entry.source_artists.length > 0}
+                            <span class="review-muted"> — {entry.source_artists.join(", ")}</span>
+                          {/if}
+                        </span>
+                        <span class="review-matched">
+                          → {entry.matched_track.title} ({formatArtists(entry.matched_track.artists)}, {formatDuration(entry.matched_track.duration_secs)})
+                        </span>
+                      </div>
+                      {#if onSearchMatchCandidates}
+                        <button
+                          type="button"
+                          class="alt-chip"
+                          onclick={() =>
+                            runMatchLookup(
+                              lookupKey,
+                              `${entry.source_title} ${entry.source_artists[0] ?? ""}`.trim(),
+                            )}
+                        >
+                          {activeLookupKey === lookupKey ? "Close" : "Search YT"}
+                        </button>
+                      {/if}
+                    </div>
+                    {#if entry.alternatives && entry.alternatives.length > 0}
+                      <div class="alt-row">
+                        <span class="alt-label mono">Swap:</span>
+                        {#each entry.alternatives as alt (alt.id)}
+                          <button
+                            type="button"
+                            class="alt-chip"
+                            onclick={() =>
+                              onReplacePlaylistTrack?.(
+                                spotifyImportReport!.detail.playlist.id,
+                                entry.position,
+                                alt,
+                              )}
+                          >
+                            {alt.title} · {formatArtists(alt.artists)} ({formatDuration(alt.duration_secs)})
+                          </button>
+                        {/each}
+                      </div>
+                    {/if}
+                    {#if activeLookupKey === lookupKey}
+                      <div class="alt-row">
+                        {#if lookupBusy}
+                          <span class="alt-label mono">Searching...</span>
+                        {:else if lookupResults.length === 0}
+                          <span class="alt-label mono">No results.</span>
+                        {:else}
+                          {#each lookupResults as hit (hit.id)}
+                            <button
+                              type="button"
+                              class="alt-chip"
+                              onclick={async () => {
+                                const ok = await onReplacePlaylistTrack?.(
+                                  spotifyImportReport!.detail.playlist.id,
+                                  entry.position,
+                                  hit,
+                                );
+                                if (ok) {
+                                  activeLookupKey = null;
+                                  lookupResults = [];
+                                }
+                              }}
+                            >
+                              {hit.title} · {formatArtists(hit.artists)} ({formatDuration(hit.duration_secs)})
+                            </button>
+                          {/each}
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
         {#if spotifyImportReport.skipped_tracks.length > 0}
+          {@const hasRichSkipped = (spotifyImportReport.skipped_items?.length ?? 0) > 0}
           {@const visibleSkipped = showAllSkipped
             ? spotifyImportReport.skipped_tracks
             : spotifyImportReport.skipped_tracks.slice(0, 4)}
@@ -480,7 +793,66 @@
             <span class="skipped-label">
               Skipped ({spotifyImportReport.skipped_tracks.length} unmatched or non-track):
             </span>
-            <span class="skipped-items">{visibleSkipped.join(" · ")}</span>
+            {#if hasRichSkipped && onSearchMatchCandidates && onAddSkippedSpotifyTrack}
+              {@const shownItems = showAllSkipped
+                ? spotifyImportReport.skipped_items!
+                : spotifyImportReport.skipped_items!.slice(0, 4)}
+              <div class="skipped-action-list">
+                {#each shownItems as sk (`sk-${sk.title}-${sk.reason}`)}
+                  {@const skKey = `skip-${sk.title}`}
+                  <div class="skipped-item-row">
+                    <span class="skipped-items">
+                      {sk.title}{#if sk.artists?.length} — {sk.artists.join(", ")}{/if}
+                      <span class="review-muted">({sk.reason})</span>
+                    </span>
+                    {#if sk.reason === "unmatched"}
+                      <button
+                        type="button"
+                        class="alt-chip"
+                        onclick={() =>
+                          runMatchLookup(
+                            skKey,
+                            `${sk.title} ${sk.artists?.[0] ?? ""}`.trim(),
+                          )}
+                      >
+                        {activeLookupKey === skKey ? "Close" : "Find & Add"}
+                      </button>
+                    {/if}
+                    {#if activeLookupKey === skKey}
+                      <div class="alt-row">
+                        {#if lookupBusy}
+                          <span class="alt-label mono">Searching...</span>
+                        {:else if lookupResults.length === 0}
+                          <span class="alt-label mono">No results.</span>
+                        {:else}
+                          {#each lookupResults as hit (hit.id)}
+                            <button
+                              type="button"
+                              class="alt-chip"
+                              onclick={async () => {
+                                const ok = await onAddSkippedSpotifyTrack?.(
+                                  spotifyImportReport!.detail.playlist.id,
+                                  hit,
+                                  sk.title,
+                                );
+                                if (ok) {
+                                  activeLookupKey = null;
+                                  lookupResults = [];
+                                }
+                              }}
+                            >
+                              + {hit.title} · {formatArtists(hit.artists)} ({formatDuration(hit.duration_secs)})
+                            </button>
+                          {/each}
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <span class="skipped-items">{visibleSkipped.join(" · ")}</span>
+            {/if}
             {#if spotifyImportReport.skipped_tracks.length > 4}
               <button
                 type="button"
@@ -593,6 +965,10 @@
                 <span>·</span>
                 <span class="accent-stat">{filteredTracks.length} shown</span>
               {/if}
+              {#if canSyncSelected && selectedPlaylist?.playlist.last_synced_at}
+                <span>·</span>
+                <span>Synced {formatLastSynced(selectedPlaylist.playlist.last_synced_at)}</span>
+              {/if}
             </div>
           </div>
 
@@ -616,6 +992,18 @@
                   <span>Shuffle</span>
                 </button>
               {/if}
+            {/if}
+            {#if filter === "playlists" && selectedPlaylist && canSyncSelected && onSyncSpotifyPlaylist}
+              <button
+                type="button"
+                class="btn-ghost"
+                disabled={libraryBusy}
+                onclick={() => onSyncSpotifyPlaylist?.(selectedPlaylist!.playlist.id)}
+                aria-label={`Re-sync ${selectedPlaylist.playlist.name} from Spotify`}
+              >
+                <RefreshCw size={14} class={libraryBusy ? "spin" : ""} />
+                <span class="hide-sm">{libraryBusy ? "Syncing..." : "Re-sync"}</span>
+              </button>
             {/if}
             {#if filter === "playlists" && selectedPlaylist}
               <button
@@ -738,11 +1126,7 @@
                   type="button"
                   class="sleeve-hit"
                   onclick={() => {
-                    if (
-                      typeof window !== "undefined" &&
-                      window.matchMedia("(hover: none)").matches &&
-                      !isFocused
-                    ) {
+                    if (isTouchLayout() && !isFocused) {
                       selectedIndex = idx;
                       return;
                     }
@@ -958,6 +1342,7 @@
   .crate-shell {
     height: 100%;
     width: 100%;
+    min-width: 0;
     background: var(--deck-bg);
     display: flex;
     flex-direction: column;
@@ -973,6 +1358,8 @@
     gap: 12px;
     flex-wrap: wrap;
     flex-shrink: 0;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .header-left,
@@ -981,6 +1368,8 @@
     align-items: center;
     gap: 10px;
     flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .archive-tag {
@@ -1208,6 +1597,211 @@
     color: var(--accent);
     font-weight: 600;
     font-size: 11px;
+  }
+
+  .csv-import-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 8px;
+  }
+
+  .sr-file-input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .csv-hint {
+    font-size: 11.5px;
+    color: var(--deck-muted);
+  }
+
+  .sp-progress-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 2px;
+  }
+
+  .sp-progress-bar {
+    height: 5px;
+    width: 100%;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    overflow: hidden;
+  }
+
+  .sp-progress-fill {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transition: width 160ms ease;
+  }
+
+  .low-conf-chip {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    background: rgba(235, 162, 35, 0.18);
+    color: var(--warn-text);
+  }
+
+  .review-panel {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--deck-border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+
+  .review-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .review-count,
+  .review-empty,
+  .review-muted {
+    font-size: 11px;
+    color: var(--deck-muted);
+  }
+
+  .review-empty {
+    margin: 0;
+  }
+
+  .review-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .review-row {
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.14);
+    border: 1px solid var(--deck-border);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .review-row-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .review-copy {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+  }
+
+  .review-source {
+    font-weight: 600;
+    color: var(--deck-text);
+  }
+
+  .review-matched {
+    color: var(--deck-muted);
+    font-size: 11px;
+  }
+
+  .conf-pill {
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    letter-spacing: 0.04em;
+  }
+
+  .conf-pill.high {
+    background: rgba(34, 197, 94, 0.18);
+    color: #4ade80;
+  }
+
+  .conf-pill.medium {
+    background: rgba(235, 162, 35, 0.18);
+    color: var(--warn-text);
+  }
+
+  .conf-pill.low {
+    background: rgba(235, 50, 35, 0.2);
+    color: #ff6b61;
+  }
+
+  .alt-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .alt-label {
+    font-size: 10.5px;
+    color: var(--deck-muted);
+  }
+
+  .alt-chip {
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    border: 1px solid var(--deck-border);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--deck-text);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .alt-chip:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .skipped-action-list {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 2px;
+  }
+
+  .skipped-item-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  :global(.spin) {
+    animation: sp-spin 0.9s linear infinite;
+  }
+
+  @keyframes sp-spin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   /* Two-pane Studio Crate Workspace */
@@ -2136,20 +2730,28 @@
       gap: 8px;
     }
 
+    .header-left {
+      width: 100%;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
     .header-right {
       width: 100%;
       justify-content: space-between;
+      gap: 6px;
     }
 
     .track-filter-box {
-      flex: 1;
-      min-width: 120px;
+      flex: 1 1 110px;
+      min-width: 0;
       width: auto;
     }
 
     .mini-pill {
       min-height: 34px;
-      padding: 6px 12px;
+      padding: 6px 10px;
+      white-space: nowrap;
     }
 
     .mode-toggle button {

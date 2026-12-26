@@ -25,12 +25,16 @@
   import type {
     AppSettings,
     AudioQuality,
+    EqSettings,
     PlaybackState,
+    UpdateChannel,
     UpdateInfo,
   } from "@tunify/shared-types";
   import { tunifyApi } from "../api";
+  import { getTunifyTransport } from "../bridge";
   import { isMobileRuntime } from "../platform";
   import ConfirmDangerDialog from "./ConfirmDangerDialog.svelte";
+  import EqualizerPanel from "./EqualizerPanel.svelte";
 
   export type DeckTheme = "paper" | "crimson" | "noir";
 
@@ -98,6 +102,7 @@
   const DEFAULT_AI_MODEL = "minimaxai/minimax-m3.1-flash";
   const DEFAULT_AI_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions";
   const isMobile = isMobileRuntime();
+  const isWeb = getTunifyTransport().kind === "web";
 
   let aiEnabled = $state(false);
   let aiModel = $state(DEFAULT_AI_MODEL);
@@ -105,6 +110,14 @@
   let sponsorblock = $state(true);
   let quality = $state<AudioQuality>("high");
   let cacheMaxMb = $state(1024);
+  let updateChannel = $state<UpdateChannel>("beta");
+  let eqSettings = $state<EqSettings>({
+    enabled: false,
+    preamp_db: 0,
+    bands_db: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    balance: 0,
+    mono: false,
+  });
   let apiKeyInput = $state("");
   let showApiKey = $state(false);
   let showAiAdvanced = $state(false);
@@ -133,6 +146,8 @@
       s.sponsorblock_enabled,
       s.preferred_audio_quality,
       s.cache_max_mb,
+      s.update_channel ?? "beta",
+      s.eq ?? null,
     ]);
   }
 
@@ -146,7 +161,11 @@
   });
 
   onDestroy(() => {
-    if (debounceTimer) clearTimeout(debounceTimer);
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+      void persistSettings();
+    }
   });
 
   async function checkUpdates() {
@@ -192,7 +211,7 @@
     if (pendingDanger === "library") {
       return {
         title: "Erase entire music library?",
-        description: "This permanently clears your local SQLite music collection. Your playback preferences and API key remain safe.",
+        description: `This permanently clears your local ${isWeb ? "IndexedDB" : "SQLite"} music collection. Your playback preferences and API key remain safe.`,
         items: [
           "All saved playlists and track order",
           "All liked songs",
@@ -225,13 +244,21 @@
     sponsorblock = settings.sponsorblock_enabled;
     quality = settings.preferred_audio_quality;
     cacheMaxMb = settings.cache_max_mb;
+    updateChannel = settings.update_channel ?? "beta";
+    updateNote = "";
+    if (settings.eq) {
+      eqSettings = {
+        ...settings.eq,
+        bands_db: [...(settings.eq.bands_db ?? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0])],
+      };
+    }
   });
 
   async function persistSettings(opts?: {
     apiKey?: string;
     toast?: string;
     status?: string;
-  }) {
+  }): Promise<boolean> {
     if (debounceTimer) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
@@ -252,6 +279,8 @@
       sponsorblock_enabled: sponsorblock,
       preferred_audio_quality: quality,
       cache_max_mb: clampedCache,
+      update_channel: updateChannel,
+      eq: eqSettings,
     };
 
     const keyToSave = opts?.apiKey?.trim() || undefined;
@@ -261,17 +290,19 @@
 
     try {
       const updated = await tunifyApi.updateSettings(payload, keyToSave);
-      if (seq !== saveSeq) return;
+      if (seq !== saveSeq) return false;
       lastSyncedKey = settingsFingerprint(updated);
       if (keyToSave) apiKeyInput = "";
       onSaved(updated);
       syncState = "saved";
       if (opts?.status) statusMsg = opts.status;
       if (opts?.toast) onNotify?.(opts.toast);
+      return true;
     } catch (e) {
-      if (seq !== saveSeq) return;
+      if (seq !== saveSeq) return false;
       syncState = "error";
       errorMsg = String(e);
+      return false;
     }
   }
 
@@ -540,6 +571,8 @@
         {#each QUALITY_OPTIONS as opt (opt.id)}
           <button
             type="button"
+            role="radio"
+            aria-checked={quality === opt.id}
             class="seg-opt"
             class:selected={quality === opt.id}
             onclick={() => {
@@ -610,6 +643,19 @@
         <span class="unit-tag mono">MB (64–20,480)</span>
       </div>
     </div>
+
+    {#if !isMobile}
+      <div class="control-block">
+        <span class="ctrl-label">Audio DSP &amp; Equalizer (Desktop &amp; Web)</span>
+        <EqualizerPanel
+          value={eqSettings}
+          onChange={(next) => {
+            eqSettings = next;
+            void persistSettings();
+          }}
+        />
+      </div>
+    {/if}
   </div>
 
   <div class="studio-section">
@@ -785,7 +831,7 @@
     <div class="danger-row">
       <div class="danger-info">
         <strong>Library backup (JSON)</strong>
-        <span>Export or restore playlists, liked songs, and listening history</span>
+        <span>Export or restore playlists, liked songs, and settings</span>
       </div>
       <div class="row-actions">
         <button type="button" class="pill-btn" onclick={exportLibrary}>
@@ -797,6 +843,47 @@
           <span>Import JSON</span>
           <input type="file" accept=".json,application/json" onchange={importLibrary} hidden />
         </label>
+      </div>
+    </div>
+
+    <div class="danger-row">
+      <div class="danger-info">
+        <strong>Update channel</strong>
+        <span>Choose Stable releases or include Beta pre-releases</span>
+      </div>
+      <div class="row-actions" role="radiogroup" aria-label="Update channel">
+        <button
+          type="button"
+          role="radio"
+          aria-checked={updateChannel === "stable"}
+          class="preset-chip mono"
+          class:selected={updateChannel === "stable"}
+          onclick={() => {
+            updateChannel = "stable";
+            updateNote = "";
+            void persistSettings({ toast: "Update channel: Stable" }).then((ok) => {
+              if (ok) void checkUpdates();
+            });
+          }}
+        >
+          Stable
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={updateChannel === "beta"}
+          class="preset-chip mono"
+          class:selected={updateChannel === "beta"}
+          onclick={() => {
+            updateChannel = "beta";
+            updateNote = "";
+            void persistSettings({ toast: "Update channel: Beta" }).then((ok) => {
+              if (ok) void checkUpdates();
+            });
+          }}
+        >
+          Beta
+        </button>
       </div>
     </div>
 
@@ -1023,6 +1110,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
+    flex-wrap: wrap;
+    min-width: 0;
   }
 
   .sec-hint {
@@ -1185,6 +1274,8 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .sec-idx {

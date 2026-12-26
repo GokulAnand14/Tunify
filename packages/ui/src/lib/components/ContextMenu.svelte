@@ -90,7 +90,39 @@
     menu;
     showPlaylists = false;
     clampToViewport();
+    if (menu) {
+      queueMicrotask(() => {
+        const first = menuEl?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+        first?.focus();
+      });
+    }
   });
+
+  function handleMenuKeydown(e: KeyboardEvent) {
+    if (!menuEl) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+      return;
+    }
+    const items = Array.from(menuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+    if (items.length === 0) return;
+    const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      items[(curIdx + 1) % items.length]?.focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      items[curIdx <= 0 ? items.length - 1 : curIdx - 1]?.focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      items[0]?.focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      items[items.length - 1]?.focus();
+    }
+  }
 
   $effect(() => {
     void showPlaylists;
@@ -123,6 +155,8 @@
       bind:this={menuEl}
       class="ctx-menu"
       role="menu"
+      tabindex="-1"
+      onkeydown={handleMenuKeydown}
       style={`left:${clampedPos.left}px;top:${clampedPos.top}px;`}
     >
       <div class="ctx-sheet-handle" aria-hidden="true"></div>
@@ -147,6 +181,7 @@
 
         <button
           type="button"
+          role="menuitem"
           class="ctx-item"
           onclick={() => {
             onPlayTrack(track, trackList, trackIndex);
@@ -159,6 +194,7 @@
 
         <button
           type="button"
+          role="menuitem"
           class="ctx-item"
           onclick={() => {
             onEnqueue(track, true);
@@ -171,6 +207,7 @@
 
         <button
           type="button"
+          role="menuitem"
           class="ctx-item"
           onclick={() => {
             onEnqueue(track, false);
@@ -183,6 +220,7 @@
 
         <button
           type="button"
+          role="menuitem"
           class="ctx-item"
           onclick={() => {
             onStartRadio(track);
@@ -197,6 +235,7 @@
 
         <button
           type="button"
+          role="menuitem"
           class="ctx-item"
           onclick={() => {
             onToggleLike(track);
@@ -229,6 +268,7 @@
                 {#each playlists as pl (pl.id)}
                   <button
                     type="button"
+                    role="menuitem"
                     class="ctx-item"
                     onclick={() => {
                       onAddToPlaylist(pl.id, track);
@@ -245,6 +285,7 @@
 
         <button
           type="button"
+          role="menuitem"
           class="ctx-item"
           onclick={() => copyTrackInfo(track)}
         >
@@ -274,6 +315,7 @@
 
         <button
           type="button"
+          role="menuitem"
           class="ctx-item"
           onclick={() => {
             onOpenSearch();
@@ -287,6 +329,7 @@
 
         <button
           type="button"
+          role="menuitem"
           class="ctx-item"
           onclick={() => {
             onNavigate("deck");
@@ -299,6 +342,7 @@
 
         <button
           type="button"
+          role="menuitem"
           class="ctx-item"
           onclick={() => {
             onNavigate("library");
@@ -311,6 +355,7 @@
 
         <button
           type="button"
+          role="menuitem"
           class="ctx-item"
           onclick={() => {
             onNavigate("lyrics");
@@ -325,6 +370,7 @@
 
         <button
           type="button"
+          role="menuitem"
           class="ctx-item"
           onclick={() => {
             onNavigate("inspector");
@@ -337,6 +383,7 @@
 
         <button
           type="button"
+          role="menuitem"
           class="ctx-item"
           onclick={() => {
             onNavigate("settings");

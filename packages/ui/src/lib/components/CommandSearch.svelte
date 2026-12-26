@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { Clock, Disc3, Heart, Info, MoreHorizontal, Play, Search, X } from "lucide-svelte";
-  import type { Playlist, SearchSuggestions, Track } from "@tunify/shared-types";
+  import type { SearchSuggestions, Track } from "@tunify/shared-types";
   import { formatArtists, formatDuration } from "../format";
   import TrackArtwork from "./TrackArtwork.svelte";
 
@@ -13,16 +13,12 @@
     loading: boolean;
     activeTrackId?: string;
     likedIds: Set<string>;
-    playlists: Playlist[];
     onClose: () => void;
     onQueryChange: (next: string) => void;
     onSubmit: () => void;
     onPickTerm: (term: string) => void;
     onPlayFromList: (tracks: Track[], index: number) => void;
-    onEnqueue: (track: Track, playNext: boolean) => void;
     onToggleLike: (track: Track) => void;
-    onStartRadio: (track: Track) => void;
-    onAddToPlaylist: (playlistId: string, track: Track) => void;
     onContextTrack?: (
       track: Track,
       list: Track[],
@@ -51,10 +47,32 @@
 
   const RECENT_SEARCHES_KEY = "tunify.recentSearches";
 
+  type NavItem =
+    | { kind: "term"; term: string }
+    | { kind: "suggestion_track"; index: number; track: Track }
+    | { kind: "result"; index: number; track: Track };
+
   let inputEl = $state<HTMLInputElement | null>(null);
   let selectedIdx = $state(-1);
-  let listEl = $state<HTMLDivElement | null>(null);
+  let bodyEl = $state<HTMLDivElement | null>(null);
   let recentSearches = $state<string[]>([]);
+  let previouslyFocused: HTMLElement | null = null;
+  let wasOpen = false;
+
+  let visibleTerms = $derived(suggestions.terms.slice(0, 6));
+  let navItems = $derived.by<NavItem[]>(() => {
+    const items: NavItem[] = [];
+    for (const term of visibleTerms) {
+      items.push({ kind: "term", term });
+    }
+    suggestions.tracks.forEach((track, index) => {
+      items.push({ kind: "suggestion_track", index, track });
+    });
+    results.forEach((track, index) => {
+      items.push({ kind: "result", index, track });
+    });
+    return items;
+  });
 
   onMount(() => {
     try {
@@ -92,21 +110,58 @@
 
   $effect(() => {
     if (open) {
+      if (!wasOpen) {
+        wasOpen = true;
+        previouslyFocused =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      }
       selectedIdx = -1;
       queueMicrotask(() => inputEl?.focus());
+    } else if (wasOpen) {
+      wasOpen = false;
+      const prev = previouslyFocused;
+      previouslyFocused = null;
+      queueMicrotask(() => prev?.focus());
     }
   });
 
   $effect(() => {
     void results;
+    void suggestions;
     void query;
     selectedIdx = -1;
   });
 
-  function scrollSelectedIntoView(index: number) {
-    if (!listEl || index < 0) return;
-    const row = listEl.querySelector<HTMLElement>(`[data-row-idx="${index}"]`);
-    row?.scrollIntoView({ block: "nearest" });
+  function scrollSelectedIntoView(navIndex: number) {
+    if (!bodyEl || navIndex < 0) return;
+    const item = navItems[navIndex];
+    if (!item) return;
+    let selector = "";
+    if (item.kind === "suggestion_track") selector = `[data-sg-idx="${item.index}"]`;
+    else if (item.kind === "result") selector = `[data-row-idx="${item.index}"]`;
+    if (!selector) return;
+    const el = bodyEl.querySelector<HTMLElement>(selector);
+    el?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
+  function activateNavItem(navIndex: number): boolean {
+    const item = navItems[navIndex];
+    if (!item) return false;
+    if (item.kind === "term") {
+      recordRecent(item.term);
+      onPickTerm(item.term);
+      return true;
+    }
+    if (item.kind === "suggestion_track") {
+      recordRecent(query);
+      onPlayFromList(suggestions.tracks, item.index);
+      onClose();
+      return true;
+    }
+    recordRecent(query);
+    onPlayFromList(results, item.index);
+    onClose();
+    return true;
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -115,20 +170,20 @@
       onClose();
       return;
     }
-    if (results.length === 0) return;
+    if (navItems.length === 0) return;
 
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      selectedIdx = (selectedIdx + 1) % results.length;
+      selectedIdx = (selectedIdx + 1) % navItems.length;
       scrollSelectedIntoView(selectedIdx);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      selectedIdx = selectedIdx <= 0 ? results.length - 1 : selectedIdx - 1;
+      selectedIdx = selectedIdx <= 0 ? navItems.length - 1 : selectedIdx - 1;
       scrollSelectedIntoView(selectedIdx);
-    } else if (e.key === "Enter" && selectedIdx >= 0 && results[selectedIdx]) {
-      e.preventDefault();
-      onPlayFromList(results, selectedIdx);
-      onClose();
+    } else if (e.key === "Enter" && selectedIdx >= 0) {
+      if (activateNavItem(selectedIdx)) {
+        e.preventDefault();
+      }
     }
   }
 </script>
@@ -155,14 +210,11 @@
         class="finder-bar"
         onsubmit={(e) => {
           e.preventDefault();
-          if (selectedIdx >= 0 && results[selectedIdx]) {
-            recordRecent(query);
-            onPlayFromList(results, selectedIdx);
-            onClose();
-          } else {
-            recordRecent(query);
-            onSubmit();
+          if (selectedIdx >= 0 && activateNavItem(selectedIdx)) {
+            return;
           }
+          recordRecent(query);
+          onSubmit();
         }}
       >
         <div class="finder-glyph" class:pulsing={loading}>
@@ -200,10 +252,19 @@
         </button>
       </form>
 
-      {#if suggestions.terms.length > 0}
+      {#if visibleTerms.length > 0}
         <div class="stamp-row">
-          {#each suggestions.terms.slice(0, 6) as term (term)}
-            <button type="button" class="stamp-chip" onclick={() => onPickTerm(term)}>
+          {#each visibleTerms as term, idx (term)}
+            <button
+              type="button"
+              class="stamp-chip"
+              class:selected={selectedIdx === idx}
+              onmouseenter={() => (selectedIdx = idx)}
+              onclick={() => {
+                recordRecent(term);
+                onPickTerm(term);
+              }}
+            >
               <span class="hash">#</span>
               {term}
             </button>
@@ -211,7 +272,7 @@
         </div>
       {/if}
 
-      <div class="finder-body">
+      <div class="finder-body" bind:this={bodyEl}>
         {#if suggestions.tracks.length > 0}
           <section class="sleeve-strip-section">
             <header class="section-cap">
@@ -220,10 +281,14 @@
             </header>
             <div class="sleeve-strip">
               {#each suggestions.tracks as track, idx (`sg-${track.id}`)}
+                {@const navPos = visibleTerms.length + idx}
                 <div
                   class="sleeve-card"
+                  class:selected={selectedIdx === navPos}
+                  data-sg-idx={idx}
                   role="group"
                   aria-label={track.title}
+                  onmouseenter={() => (selectedIdx = navPos)}
                   oncontextmenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -285,10 +350,11 @@
               <span class="eyebrow mono">TRACK PRESSINGS</span>
               <span class="cap-note mono">{results.length} found</span>
             </header>
-            <div class="finder-deck" bind:this={listEl}>
+            <div class="finder-deck">
               {#each results as track, idx (`res-${track.id}-${idx}`)}
                 {@const isPlaying = track.id === activeTrackId}
-                {@const isSelected = idx === selectedIdx}
+                {@const navPos = visibleTerms.length + suggestions.tracks.length + idx}
+                {@const isSelected = navPos === selectedIdx}
                 {@const isLiked = likedIds.has(track.id)}
                 <div
                   class="finder-row"
@@ -297,7 +363,7 @@
                   data-row-idx={idx}
                   role="group"
                   aria-label={track.title}
-                  onmouseenter={() => (selectedIdx = idx)}
+                  onmouseenter={() => (selectedIdx = navPos)}
                   oncontextmenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -445,7 +511,7 @@
     display: flex;
     justify-content: center;
     align-items: flex-start;
-    padding: 58px 20px 24px;
+    padding: max(58px, env(safe-area-inset-top, 0px)) 20px 24px;
     z-index: 90;
   }
 
@@ -453,7 +519,7 @@
     position: relative;
     overflow: hidden;
     width: min(820px, 100%);
-    max-height: min(760px, 84vh);
+    max-height: min(760px, 84dvh);
     display: flex;
     flex-direction: column;
     background: rgba(13, 14, 18, 0.96);
@@ -588,7 +654,8 @@
     font-weight: 700;
   }
 
-  .stamp-chip:hover {
+  .stamp-chip:hover,
+  .stamp-chip.selected {
     background: rgba(235, 50, 35, 0.14);
     border-color: rgba(235, 50, 35, 0.45);
     color: #fff;
@@ -673,7 +740,8 @@
     box-shadow: inset 0 0 0 8px var(--accent), inset 0 0 0 11px #0c0c0f;
   }
 
-  .sleeve-card:hover .vinyl-peek {
+  .sleeve-card:hover .vinyl-peek,
+  .sleeve-card.selected .vinyl-peek {
     transform: translateX(18px) rotate(28deg);
   }
 
@@ -698,7 +766,8 @@
     transition: opacity 130ms ease;
   }
 
-  .sleeve-card:hover .sleeve-play {
+  .sleeve-card:hover .sleeve-play,
+  .sleeve-card.selected .sleeve-play {
     opacity: 1;
   }
 
@@ -977,16 +1046,6 @@
   .sk-s-dur {
     width: 34px;
     height: 11px;
-  }
-
-  .crate-finder :global(.spin) {
-    animation: crate-spin 0.9s linear infinite;
-  }
-
-  @keyframes crate-spin {
-    to {
-      transform: rotate(360deg);
-    }
   }
 
   @media (hover: none), (max-width: 900px) {

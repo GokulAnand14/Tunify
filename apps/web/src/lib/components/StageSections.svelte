@@ -48,7 +48,11 @@
   let crateRoleEl = $state<HTMLParagraphElement | null>(null);
 
   let selectedCrateIndex = $state(0);
-  let copiedClone = $state(false);
+  let copyState = $state<"idle" | "copied" | "failed">("idle");
+  let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let waveAnim: ReturnType<typeof animate> | null = null;
+  let reducedMotion = false;
+  let docHidden = false;
 
   const CLONE_CMD = "git clone https://github.com/GokulAnand14/Tunify.git";
 
@@ -73,10 +77,25 @@
     },
   ];
 
+  function syncWaveAnim() {
+    if (!waveAnim) return;
+    if (isSpinning && !reducedMotion && !docHidden) {
+      waveAnim.play();
+    } else {
+      waveAnim.pause();
+    }
+  }
+
+  $effect(() => {
+    void isSpinning;
+    syncWaveAnim();
+  });
+
   function selectCrate(index: number) {
-    selectedCrateIndex = index;
-    const role = WORKSPACE_CRATES[index]?.role ?? "";
-    if (crateRoleEl) {
+    const clamped = Math.max(0, Math.min(WORKSPACE_CRATES.length - 1, index));
+    selectedCrateIndex = clamped;
+    const role = WORKSPACE_CRATES[clamped]?.role ?? "";
+    if (crateRoleEl && !reducedMotion) {
       animate(crateRoleEl, {
         textContent: scrambleText({
           text: role,
@@ -88,14 +107,36 @@
     }
   }
 
+  function handleCrateTabKeyDown(e: KeyboardEvent, idx: number) {
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") {
+      nextIdx = (idx + 1) % WORKSPACE_CRATES.length;
+    } else if (e.key === "ArrowLeft") {
+      nextIdx = (idx - 1 + WORKSPACE_CRATES.length) % WORKSPACE_CRATES.length;
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = WORKSPACE_CRATES.length - 1;
+    }
+    if (nextIdx === null) return;
+    e.preventDefault();
+    selectCrate(nextIdx);
+    const tabBtn = document.getElementById(`crate-tab-${nextIdx}`);
+    tabBtn?.focus();
+  }
+
   async function copyCloneCommand() {
+    if (copyResetTimer !== null) clearTimeout(copyResetTimer);
     try {
       await navigator.clipboard.writeText(CLONE_CMD);
-      copiedClone = true;
-      setTimeout(() => (copiedClone = false), 1800);
+      copyState = "copied";
     } catch {
-      copiedClone = false;
+      copyState = "failed";
     }
+    copyResetTimer = setTimeout(() => {
+      copyState = "idle";
+      copyResetTimer = null;
+    }, 2200);
   }
 
   function handleCardHover(el: EventTarget | null, entering: boolean) {
@@ -109,10 +150,18 @@
   }
 
   onMount(() => {
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (reduced || !stageRootEl) return;
+    reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    docHidden = document.hidden;
+    if (reducedMotion || !stageRootEl) return;
 
     const cleanups: Array<() => void> = [];
+
+    const onVisibilityChange = () => {
+      docHidden = document.hidden;
+      syncWaveAnim();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    cleanups.push(() => document.removeEventListener("visibilitychange", onVisibilityChange));
 
     // 1. Hero kinetic entrance (splitText + scrambleText + staggered wave)
     if (heroTitleEl && heroEyebrowEl && heroTaglineEl) {
@@ -162,7 +211,7 @@
     // 2. Ambient EQ waveform animation on Hero
     const waveBars = stageRootEl.querySelectorAll(".eq-strip-bar");
     if (waveBars.length > 0) {
-      const waveAnim = animate(waveBars, {
+      waveAnim = animate(waveBars, {
         scaleY: [
           { to: () => 0.25 + Math.random() * 0.85, duration: 420 },
           { to: 0.2, duration: 420 },
@@ -172,15 +221,82 @@
         alternate: true,
         ease: "inOut(2)",
       });
-      cleanups.push(() => waveAnim.pause());
+      syncWaveAnim();
+      cleanups.push(() => {
+        waveAnim?.pause();
+        waveAnim = null;
+      });
     }
 
     // 3. Scroll-snapping reveals + dual slant divider slices for sections 02..05
     const scrollSections = stageRootEl.querySelectorAll<HTMLElement>("[data-reveal-section]");
+    const revealedSections = new WeakSet<HTMLElement>();
+    const revealTargets = new Map<
+      HTMLElement,
+      { items: NodeListOf<HTMLElement>; slants: NodeListOf<HTMLElement> }
+    >();
+
+    const triggerSectionReveal = (sec: HTMLElement) => {
+      if (revealedSections.has(sec)) return;
+      revealedSections.add(sec);
+      const group = revealTargets.get(sec);
+      if (!group) return;
+      const { items, slants } = group;
+
+      if (slants.length > 0) {
+        animate(slants, {
+          scaleX: [0, 1],
+          duration: 540,
+          delay: stagger(90),
+          ease: "out(3)",
+        });
+      }
+
+      animate(items, {
+        opacity: [0, 1],
+        y: [32, 0],
+        duration: 580,
+        delay: stagger(68),
+        ease: spring({ stiffness: 200, damping: 23 }),
+      });
+
+      const scrambleTarget = sec.querySelector<HTMLElement>("[data-scramble]");
+      if (scrambleTarget) {
+        animate(scrambleTarget, {
+          textContent: scrambleText({
+            chars: "uppercase",
+            cursor: "_",
+            duration: 480,
+          }),
+        });
+      }
+    };
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting && entry.target instanceof HTMLElement) {
+            triggerSectionReveal(entry.target);
+            io.unobserve(entry.target);
+          }
+        }
+      },
+      { threshold: 0.08 },
+    );
+    cleanups.push(() => io.disconnect());
+
     for (const sec of scrollSections) {
       const items = sec.querySelectorAll<HTMLElement>("[data-reveal]");
       const slants = sec.querySelectorAll<HTMLElement>(".slant-bar");
       if (items.length === 0) continue;
+
+      revealTargets.set(sec, { items, slants });
+
+      const rect = sec.getBoundingClientRect();
+      if (rect.top < window.innerHeight * 0.95 && rect.bottom > 0) {
+        revealedSections.add(sec);
+        continue;
+      }
 
       for (const item of items) {
         item.style.opacity = "0";
@@ -190,41 +306,25 @@
         slant.style.transform = "scaleX(0)";
       }
 
+      io.observe(sec);
+
       const observer = onScroll({
         target: sec,
         enter: "bottom-=20% top",
-        onEnter: () => {
-          if (slants.length > 0) {
-            animate(slants, {
-              scaleX: [0, 1],
-              duration: 540,
-              delay: stagger(90),
-              ease: "out(3)",
-            });
-          }
-
-          animate(items, {
-            opacity: [0, 1],
-            y: [32, 0],
-            duration: 580,
-            delay: stagger(68),
-            ease: spring({ stiffness: 200, damping: 23 }),
-          });
-
-          const scrambleTarget = sec.querySelector<HTMLElement>("[data-scramble]");
-          if (scrambleTarget) {
-            animate(scrambleTarget, {
-              textContent: scrambleText({
-                chars: "uppercase",
-                cursor: "_",
-                duration: 480,
-              }),
-            });
-          }
-        },
+        onEnter: () => triggerSectionReveal(sec),
       });
       cleanups.push(() => observer.revert());
     }
+
+    const fallbackTimer = setTimeout(() => {
+      for (const sec of scrollSections) {
+        const rect = sec.getBoundingClientRect();
+        if (rect.top < window.innerHeight) {
+          triggerSectionReveal(sec);
+        }
+      }
+    }, 1200);
+    cleanups.push(() => clearTimeout(fallbackTimer));
 
     // 4. How It Works SVG signal line draw animation on scroll
     const signalPath = stageRootEl.querySelector<SVGPathElement>(".signal-trace-path");
@@ -246,6 +346,7 @@
     }
 
     return () => {
+      if (copyResetTimer !== null) clearTimeout(copyResetTimer);
       for (const fn of cleanups) fn();
     };
   });
@@ -262,7 +363,7 @@
        ========================================================= -->
   <section id="intro" class="track-section" data-section-index="0">
     <div class="section-meta mono">
-      <span class="eyebrow" bind:this={heroEyebrowEl}>SIDE A · LOCAL-FIRST AUDIO DECK</span>
+      <span class="eyebrow" aria-label="SIDE A · LOCAL-FIRST AUDIO DECK" bind:this={heroEyebrowEl}>SIDE A · LOCAL-FIRST AUDIO DECK</span>
       <span class="counter">01 / 05</span>
     </div>
 
@@ -317,7 +418,7 @@
        ========================================================= -->
   <section id="download" class="track-section" data-section-index="1" data-reveal-section>
     <div class="section-meta mono" data-reveal>
-      <span class="eyebrow" data-scramble>SIDE A · WINDOWS & ANDROID</span>
+      <span class="eyebrow" aria-label="SIDE A · WINDOWS & ANDROID" data-scramble>SIDE A · WINDOWS & ANDROID</span>
       <span class="counter">02 / 05</span>
     </div>
 
@@ -425,7 +526,7 @@
         </div>
 
         <div class="pressing-foot">
-          <span class="asset-meta mono">v1.0.0 (Beta) · No install required · Desktop &amp; mobile browsers</span>
+          <span class="asset-meta mono">{releases.version} · No install required · Desktop &amp; mobile browsers</span>
           <span class="dl-action">
             <Play size={14} />
             <span>Launch Web Player</span>
@@ -457,7 +558,7 @@
        ========================================================= -->
   <section id="opensource" class="track-section" data-section-index="2" data-reveal-section>
     <div class="section-meta mono" data-reveal>
-      <span class="eyebrow" data-scramble>SIDE B · OPEN CODEBASE</span>
+      <span class="eyebrow" aria-label="SIDE B · OPEN CODEBASE" data-scramble>SIDE B · OPEN CODEBASE</span>
       <span class="counter">03 / 05</span>
     </div>
 
@@ -490,17 +591,26 @@
           <button
             type="button"
             role="tab"
+            id={`crate-tab-${idx}`}
+            aria-controls={`crate-panel-${idx}`}
             aria-selected={selectedCrateIndex === idx}
+            tabindex={selectedCrateIndex === idx ? 0 : -1}
             class="crate-tab mono"
             class:active={selectedCrateIndex === idx}
             onclick={() => selectCrate(idx)}
+            onkeydown={(e) => handleCrateTabKeyDown(e, idx)}
           >
             <span>{crate.name}</span>
             <span class="crate-lang">{crate.lang}</span>
           </button>
         {/each}
       </div>
-      <div class="crate-detail">
+      <div
+        class="crate-detail"
+        role="tabpanel"
+        id={`crate-panel-${selectedCrateIndex}`}
+        aria-labelledby={`crate-tab-${selectedCrateIndex}`}
+      >
         <p bind:this={crateRoleEl}>{WORKSPACE_CRATES[selectedCrateIndex].role}</p>
       </div>
     </div>
@@ -511,10 +621,18 @@
         <span>{CLONE_CMD}</span>
       </div>
       <div class="clone-actions">
-        <button type="button" class="copy-btn mono" onclick={copyCloneCommand}>
-          {#if copiedClone}
+        <button
+          type="button"
+          class="copy-btn mono"
+          aria-live="polite"
+          onclick={copyCloneCommand}
+        >
+          {#if copyState === "copied"}
             <Check size={13} />
             <span>COPIED</span>
+          {:else if copyState === "failed"}
+            <Copy size={13} />
+            <span>COPY FAILED</span>
           {:else}
             <Copy size={13} />
             <span>COPY</span>
@@ -538,7 +656,7 @@
        ========================================================= -->
   <section id="how-it-works" class="track-section" data-section-index="3" data-reveal-section>
     <div class="section-meta mono" data-reveal>
-      <span class="eyebrow" data-scramble>SIDE B · SIGNAL PIPELINE</span>
+      <span class="eyebrow" aria-label="SIDE B · SIGNAL PIPELINE" data-scramble>SIDE B · SIGNAL PIPELINE</span>
       <span class="counter">04 / 05</span>
     </div>
 
@@ -583,7 +701,7 @@
        ========================================================= -->
   <section id="credits" class="track-section credits-section" data-section-index="4" data-reveal-section>
     <div class="section-meta mono" data-reveal>
-      <span class="eyebrow" data-scramble>LINER NOTES · CREDITS</span>
+      <span class="eyebrow" aria-label="LINER NOTES · CREDITS" data-scramble>LINER NOTES · CREDITS</span>
       <span class="counter">05 / 05</span>
     </div>
 
@@ -1329,7 +1447,7 @@
 
   @media (max-width: 900px) {
     .stage-root {
-      padding: 0 18px 204px;
+      padding: 0 18px calc(204px + env(safe-area-inset-bottom));
       width: 100%;
       max-width: 100%;
       overflow-x: clip;

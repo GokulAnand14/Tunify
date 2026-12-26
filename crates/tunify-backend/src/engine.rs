@@ -2,31 +2,66 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::Serialize;
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinSet;
 use tunify_ai::NvidiaNimClient;
 use tunify_audio::{AudioCache, LocalProxyServer, StreamTarget};
 use tunify_core::{
-    AiPlaylistSuggestion, AppSettings, AudioQuality, Database, LibraryExport, LyricsResult,
-    PlaybackDispatch, PlaybackState, PlaybackStatus, Playlist, PlaylistDetail, QueueManager,
-    SearchSuggestions, SpotifyImportResult, StreamInfo, Track, TransparencySnapshot,
+    AiPlaylistSuggestion, AppSettings, AudioQuality, Database, EqSettings, LibraryExport,
+    LyricsResult, MatchConfidence, PlaybackDispatch, PlaybackState, PlaybackStatus, Playlist,
+    PlaylistDetail, QueueManager, SearchSuggestions, SpotifyEntityKind, SpotifyImportProgress,
+    SpotifyImportResult, SpotifyMatchEntry, StreamInfo, Track, TransparencySnapshot,
 };
 use tunify_lyrics::LyricsClient;
-use tunify_yt::YouTubeClient;
+use tunify_yt::spotify::{MatchedSpotifyPlaylist, SpotifyTarget};
+use tunify_yt::{SpotifyProgressCallback, YouTubeClient};
+use url::Url;
 
 use crate::updater::{self, UpdateInfo};
+
+const MAX_AI_SEARCH_CONCURRENCY: usize = 4;
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn validate_ai_endpoint(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("AI endpoint URL is empty".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid AI endpoint URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("AI endpoint URL must not include credentials".to_string());
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return Err("AI endpoint URL must include a host".to_string());
+    };
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]") => Ok(()),
+        _ => Err(
+            "AI endpoint must use https:// (or loopback http://127.0.0.1 / localhost)".to_string(),
+        ),
+    }
+}
 
 pub const PLAYBACK_EVENT: &str = "tunify://playback-state";
 pub const SABR_REQUIRED_EVENT: &str = "tunify://sabr-required";
 pub const AUDIO_LEVEL_EVENT: &str = "tunify://audio-level";
+pub const SPOTIFY_PROGRESS_EVENT: &str = "tunify://spotify-import-progress";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioLevelPayload {
     pub level: f32,
     pub bass: f32,
     pub peak: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bands: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +86,7 @@ pub trait BackendSink: Send + Sync + 'static {
     fn emit_playback(&self, state: &PlaybackState);
     fn emit_sabr_required(&self, payload: &SabrRequiredPayload);
     fn emit_audio_level(&self, payload: &AudioLevelPayload);
+    fn emit_spotify_progress(&self, _payload: &SpotifyImportProgress) {}
 }
 
 #[derive(Default)]
@@ -86,6 +122,7 @@ pub trait AudioBackend: Send + Sync + 'static {
     fn stop(&self);
     fn seek(&self, position_secs: f64);
     fn set_volume(&self, volume: f32);
+    fn set_eq(&self, _eq: &EqSettings) {}
     fn position_secs(&self) -> f64;
 
     fn sync_external_position(&self, _secs: f64) {}
@@ -133,6 +170,7 @@ pub struct TunifyEngine {
     pub sponsor_skipped: AtomicU64,
     pub sabr_fallback_id: Mutex<Option<String>>,
     pub pending_resume_seek: Mutex<Option<(String, f64)>>,
+    pub playback_wake: Arc<Notify>,
     pub app_version: String,
     pub audio: Arc<dyn AudioBackend>,
     pub sink: Arc<dyn BackendSink>,
@@ -160,7 +198,14 @@ impl TunifyEngine {
         sink: Arc<dyn BackendSink>,
     ) -> Result<Arc<Self>, String> {
         let db = Database::open(data_dir.join("tunify.sqlite3")).map_err(map_err)?;
-        let initial_cache_mb = db.load_settings().map(|s| s.cache_max_mb).unwrap_or(1024);
+        let initial_settings = db.load_settings().ok();
+        let initial_cache_mb = initial_settings
+            .as_ref()
+            .map(|s| s.cache_max_mb)
+            .unwrap_or(1024);
+        if let Some(ref s) = initial_settings {
+            audio.set_eq(&s.eq);
+        }
         let yt = YouTubeClient::new(Some(&cache_dir.join("rustypipe"))).map_err(map_err)?;
         let lyrics = LyricsClient::new();
         let ai = NvidiaNimClient::new();
@@ -183,6 +228,7 @@ impl TunifyEngine {
             sponsor_skipped: AtomicU64::new(0),
             sabr_fallback_id: Mutex::new(None),
             pending_resume_seek: Mutex::new(None),
+            playback_wake: Arc::new(Notify::new()),
             app_version,
             audio,
             sink,
@@ -201,7 +247,7 @@ impl TunifyEngine {
             return;
         }
         let (tracks, queue_index, current_track, repeat, shuffle) = {
-            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.restore(sess.queue, sess.queue_index, sess.shuffle, sess.repeat);
             (
                 q.tracks().to_vec(),
@@ -223,7 +269,7 @@ impl TunifyEngine {
         let volume = sess.volume.clamp(0.0, 1.0);
         self.audio.set_volume(volume);
 
-        let mut pb = self.playback.lock().expect("playback mutex poisoned");
+        let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
         pb.status = if current_track.is_some() {
             PlaybackStatus::Paused
         } else {
@@ -246,7 +292,7 @@ impl TunifyEngine {
             return;
         }
         let session = {
-            let pb = self.playback.lock().expect("playback mutex poisoned");
+            let pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             if pb.queue.is_empty() {
                 None
             } else {
@@ -271,8 +317,11 @@ impl TunifyEngine {
         let snap = self
             .playback
             .lock()
-            .expect("playback mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
+        if snap.status == PlaybackStatus::Playing {
+            self.playback_wake.notify_one();
+        }
         self.sink.emit_playback(&snap);
     }
 
@@ -280,23 +329,36 @@ impl TunifyEngine {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(350));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut tick_count: u64 = 0;
             loop {
-                interval.tick().await;
                 let is_playing = engine
                     .playback
                     .lock()
-                    .expect("playback mutex poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .status
                     == PlaybackStatus::Playing;
                 if !is_playing {
+                    // Zero-CPU idle when paused or stopped.
+                    engine.playback_wake.notified().await;
+                    interval.reset();
+                    continue;
+                }
+                interval.tick().await;
+                let still_playing = engine
+                    .playback
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .status
+                    == PlaybackStatus::Playing;
+                if !still_playing {
                     continue;
                 }
 
                 tick_count = tick_count.wrapping_add(1);
                 let pos = engine.audio.position_secs();
                 let skip_target = {
-                    let mut pb = engine.playback.lock().expect("playback mutex poisoned");
+                    let mut pb = engine.playback.lock().unwrap_or_else(|e| e.into_inner());
                     pb.position_secs = pos;
                     pb.stream_info.as_ref().and_then(|s| {
                         s.sponsorblock_segments
@@ -312,7 +374,7 @@ impl TunifyEngine {
                     engine
                         .playback
                         .lock()
-                        .expect("playback mutex poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .position_secs = target_secs;
                 }
                 if tick_count % 28 == 0 {
@@ -331,7 +393,7 @@ impl TunifyEngine {
                 return;
             }
             let updated = {
-                let mut pb = engine.playback.lock().expect("playback mutex poisoned");
+                let mut pb = engine.playback.lock().unwrap_or_else(|e| e.into_inner());
                 if pb.current_track.as_ref().map(|t| t.id.as_str()) == Some(video_id.as_str()) {
                     if let Some(ref mut si) = pb.stream_info {
                         si.sponsorblock_segments = segments;
@@ -372,7 +434,7 @@ impl TunifyEngine {
         }
 
         let (mut queue_snapshot, queue_index) = {
-            let q = self.queue.lock().expect("queue mutex poisoned");
+            let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             (q.tracks().to_vec(), q.current_index())
         };
         if let Some(idx) = queue_index {
@@ -387,7 +449,7 @@ impl TunifyEngine {
             let mut guard = self
                 .pending_resume_seek
                 .lock()
-                .expect("pending resume seek mutex");
+                .unwrap_or_else(|e| e.into_inner());
             if guard.as_ref().map(|(id, _)| id.as_str()) == Some(track.id.as_str()) {
                 guard.take().map(|(_, s)| s)
             } else {
@@ -401,7 +463,7 @@ impl TunifyEngine {
         }
 
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.status = PlaybackStatus::Playing;
             pb.current_track = Some(effective_track);
             pb.stream_info = Some(stream_info);
@@ -419,7 +481,57 @@ impl TunifyEngine {
             self.spawn_sponsorblock_lookup(track.id.clone());
         }
 
+        if self.audio.prefers_direct_streams() && !self.is_incognito() {
+            self.spawn_next_track_prefetch();
+        }
+
         snap
+    }
+
+    fn spawn_next_track_prefetch(self: &Arc<Self>) {
+        let next_track = {
+            let mut q_copy = lock_unpoisoned(&self.queue).clone();
+            let current_id = q_copy.current_track().map(|t| t.id.clone());
+            q_copy
+                .next(false)
+                .filter(|t| Some(t.id.as_str()) != current_id.as_deref())
+                .cloned()
+        };
+        let Some(next) = next_track else {
+            return;
+        };
+        if self.cache.find_cached(&next.id).is_some() {
+            return;
+        }
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if engine.is_incognito() || engine.cache.find_cached(&next.id).is_some() {
+                return;
+            }
+            let settings = engine.db.load_settings().unwrap_or_default();
+            if let Ok(Ok(resolved)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                engine.yt.resolve_audio_stream(
+                    &next.id,
+                    settings.preferred_audio_quality,
+                    settings.sponsorblock_enabled,
+                ),
+            )
+            .await
+            {
+                let _ = engine
+                    .cache
+                    .ensure_cached_with_ua(
+                        &next.id,
+                        &resolved.format,
+                        &resolved.stream_url,
+                        resolved.user_agent.as_deref(),
+                        settings.cache_max_mb,
+                    )
+                    .await;
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -444,7 +556,7 @@ impl TunifyEngine {
         let volume = self
             .playback
             .lock()
-            .expect("playback mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .volume;
 
         let decoded_secs = match audio_source {
@@ -458,7 +570,7 @@ impl TunifyEngine {
             }
         }
         .map_err(|e| {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.status = PlaybackStatus::Error;
             pb.error = Some(e.clone());
             e
@@ -468,7 +580,7 @@ impl TunifyEngine {
             video_id: track.id.clone(),
             codec,
             bitrate_kbps,
-            sample_rate_hz: Some(44_100),
+            sample_rate_hz: None,
             source_host,
             proxy_url,
             cached,
@@ -484,10 +596,10 @@ impl TunifyEngine {
         track: Track,
         emit_sabr_event: bool,
     ) -> Result<PlaybackDispatch, String> {
-        *self.sabr_fallback_id.lock().expect("sabr fallback mutex") = None;
+        *self.sabr_fallback_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let settings = self.db.load_settings().map_err(map_err)?;
         let (queue_snapshot, queue_index) = {
-            let q = self.queue.lock().expect("queue mutex poisoned");
+            let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             (q.tracks().to_vec(), q.current_index())
         };
 
@@ -499,7 +611,7 @@ impl TunifyEngine {
                 &track,
                 PlaybackAudioSource::CachedFile(cached_path),
                 codec,
-                128,
+                0,
                 "local-cache".to_string(),
                 None,
                 settings.sponsorblock_enabled,
@@ -521,7 +633,7 @@ impl TunifyEngine {
         self.audio.stop();
 
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.status = PlaybackStatus::Loading;
             pb.current_track = Some(track.clone());
             pb.stream_info = None;
@@ -536,7 +648,7 @@ impl TunifyEngine {
 
         if self.audio.prefers_direct_streams() {
             match tokio::time::timeout(
-                Duration::from_secs(6),
+                Duration::from_millis(2800),
                 self.yt.resolve_audio_stream(
                     &track.id,
                     settings.preferred_audio_quality,
@@ -553,85 +665,77 @@ impl TunifyEngine {
                         host = %resolved.source_host,
                         "resolved direct mobile stream"
                     );
-                    if self.proxy.probe_stream_url(&resolved.stream_url).await {
-                        let still_active = self
-                            .playback
-                            .lock()
-                            .expect("playback mutex poisoned")
-                            .current_track
-                            .as_ref()
-                            .map(|t| t.id.as_str())
-                            == Some(track.id.as_str());
-                        if !still_active {
-                            return Ok(PlaybackDispatch {
-                                state: self
-                                    .playback
-                                    .lock()
-                                    .expect("playback mutex poisoned")
-                                    .clone(),
-                                needs_sabr: false,
-                                proxy_base_url: self.proxy.base_url(),
-                                quality: settings.preferred_audio_quality,
-                            });
-                        }
-
-                        let proxy_url = self
-                            .proxy
-                            .register_target(StreamTarget {
-                                video_id: track.id.clone(),
-                                upstream_url: resolved.stream_url.clone(),
-                                format: resolved.format.clone(),
-                            })
-                            .await;
-
-                        if !self.is_incognito() {
-                            let bg_cache = self.cache.clone();
-                            let bg_id = track.id.clone();
-                            let bg_fmt = resolved.format.clone();
-                            let bg_url = resolved.stream_url.clone();
-                            let bg_max_mb = settings.cache_max_mb;
-                            tokio::spawn(async move {
-                                if let Err(err) = bg_cache
-                                    .ensure_cached(&bg_id, &bg_fmt, &bg_url, bg_max_mb)
-                                    .await
-                                {
-                                    tracing::warn!(video_id = %bg_id, error = %err, "background cache failed");
-                                }
-                            });
-                        }
-
-                        let volume = self
-                            .playback
-                            .lock()
-                            .expect("playback mutex poisoned")
-                            .volume;
-                        let decoded_secs = self.audio.load_stream(proxy_url.clone(), volume)?;
-
-                        let stream_info = StreamInfo {
-                            video_id: track.id.clone(),
-                            codec: resolved.codec,
-                            bitrate_kbps: resolved.bitrate_kbps,
-                            sample_rate_hz: Some(44_100),
-                            source_host: resolved.source_host,
-                            proxy_url,
-                            cached: false,
-                            cache_path: None,
-                            sponsorblock_segments: resolved.sponsorblock_segments,
-                        };
-                        let started = self.finalize_started_playback(
-                            &track,
-                            decoded_secs,
-                            stream_info,
-                            false,
-                        );
+                    // `YouTubeClient::resolve_audio_stream` already ran a ranged probe on the
+                    // winning stream URL, so avoid issuing a redundant second range probe here.
+                    let still_active = lock_unpoisoned(&self.playback)
+                        .current_track
+                        .as_ref()
+                        .map(|t| t.id.as_str())
+                        == Some(track.id.as_str());
+                    if !still_active {
                         return Ok(PlaybackDispatch {
-                            state: started,
+                            state: lock_unpoisoned(&self.playback).clone(),
                             needs_sabr: false,
                             proxy_base_url: self.proxy.base_url(),
                             quality: settings.preferred_audio_quality,
                         });
                     }
-                    tracing::warn!(video_id = %track.id, "direct stream probe failed, falling back to SABR");
+
+                    let proxy_url = self
+                        .proxy
+                        .register_target(StreamTarget {
+                            video_id: track.id.clone(),
+                            upstream_url: resolved.stream_url.clone(),
+                            format: resolved.format.clone(),
+                            user_agent: resolved.user_agent.clone(),
+                        })
+                        .await;
+
+                    if !self.is_incognito() {
+                        let bg_cache = self.cache.clone();
+                        let bg_id = track.id.clone();
+                        let bg_fmt = resolved.format.clone();
+                        let bg_url = resolved.stream_url.clone();
+                        let bg_ua = resolved.user_agent.clone();
+                        let bg_max_mb = settings.cache_max_mb;
+                        tokio::spawn(async move {
+                            if let Err(err) = bg_cache
+                                .ensure_cached_with_ua(
+                                    &bg_id,
+                                    &bg_fmt,
+                                    &bg_url,
+                                    bg_ua.as_deref(),
+                                    bg_max_mb,
+                                )
+                                .await
+                            {
+                                tracing::warn!(video_id = %bg_id, error = %err, "background cache failed");
+                            }
+                        });
+                    }
+
+                    let volume = lock_unpoisoned(&self.playback).volume;
+                    let decoded_secs = self.audio.load_stream(proxy_url.clone(), volume)?;
+
+                    let stream_info = StreamInfo {
+                        video_id: track.id.clone(),
+                        codec: resolved.codec,
+                        bitrate_kbps: resolved.bitrate_kbps,
+                        sample_rate_hz: None,
+                        source_host: resolved.source_host,
+                        proxy_url,
+                        cached: false,
+                        cache_path: None,
+                        sponsorblock_segments: resolved.sponsorblock_segments,
+                    };
+                    let started =
+                        self.finalize_started_playback(&track, decoded_secs, stream_info, false);
+                    return Ok(PlaybackDispatch {
+                        state: started,
+                        needs_sabr: false,
+                        proxy_base_url: self.proxy.base_url(),
+                        quality: settings.preferred_audio_quality,
+                    });
                 }
                 Ok(Err(err)) => {
                     tracing::warn!(video_id = %track.id, error = %err, "resolve_audio_stream failed, falling back to SABR");
@@ -665,7 +769,7 @@ impl TunifyEngine {
         emit_sabr_event: bool,
     ) -> Result<PlaybackDispatch, String> {
         let next = {
-            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.next(manual_skip).cloned()
         };
         let settings = self.db.load_settings().map_err(map_err)?;
@@ -674,7 +778,7 @@ impl TunifyEngine {
         } else {
             self.audio.stop();
             let snap = {
-                let mut pb = self.playback.lock().expect("playback mutex poisoned");
+                let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
                 pb.status = PlaybackStatus::Stopped;
                 pb.position_secs = 0.0;
                 pb.queue_index = None;
@@ -698,20 +802,20 @@ impl TunifyEngine {
         match action {
             "play" => {
                 let needs_load = {
-                    let pb = self.playback.lock().expect("pb mutex");
+                    let pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
                     pb.status == PlaybackStatus::Paused && pb.stream_info.is_none()
                 };
                 if needs_load {
                     let _ = self.toggle_play_pause().await;
                 } else {
                     self.audio.play();
-                    self.playback.lock().expect("pb mutex").status = PlaybackStatus::Playing;
+                    self.playback.lock().unwrap_or_else(|e| e.into_inner()).status = PlaybackStatus::Playing;
                     self.emit_playback();
                 }
             }
             "pause" => {
                 self.audio.pause();
-                self.playback.lock().expect("pb mutex").status = PlaybackStatus::Paused;
+                self.playback.lock().unwrap_or_else(|e| e.into_inner()).status = PlaybackStatus::Paused;
                 self.persist_session();
                 self.emit_playback();
             }
@@ -723,7 +827,7 @@ impl TunifyEngine {
             }
             "previous" => {
                 let prev = {
-                    let mut q = self.queue.lock().expect("q mutex");
+                    let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                     q.previous().cloned()
                 };
                 if let Some(track) = prev {
@@ -739,14 +843,14 @@ impl TunifyEngine {
 
     pub fn set_playback_error(&self, message: String) {
         let fallback_track = {
-            let mut pb = self.playback.lock().expect("pb mutex");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             let can_fallback = pb
                 .stream_info
                 .as_ref()
                 .map(|si| !si.cached && si.proxy_url.contains("/stream/"))
                 .unwrap_or(false);
             if can_fallback && let Some(track) = pb.current_track.clone() {
-                let mut tried = self.sabr_fallback_id.lock().expect("sabr fallback mutex");
+                let mut tried = self.sabr_fallback_id.lock().unwrap_or_else(|e| e.into_inner());
                 if tried.as_deref() != Some(track.id.as_str()) {
                     *tried = Some(track.id.clone());
                     pb.status = PlaybackStatus::Loading;
@@ -835,41 +939,179 @@ impl TunifyEngine {
         self.db.get_playlist_detail(&created.id).map_err(map_err)
     }
 
-    pub async fn import_spotify_playlist(
-        &self,
-        url_or_id: String,
-        playlist_name: Option<String>,
-    ) -> Result<SpotifyImportResult, String> {
-        let matched = self
-            .yt
-            .import_spotify_playlist(&url_or_id)
-            .await
-            .map_err(map_err)?;
-        let final_name = playlist_name
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(matched.name);
-        let created = self
-            .db
-            .create_playlist(
-                &final_name,
-                Some("Imported from Spotify (matched via YouTube Music)"),
-            )
-            .map_err(map_err)?;
-        for track in &matched.tracks {
-            self.db
-                .add_track_to_playlist(&created.id, track)
-                .map_err(map_err)?;
+    fn spotify_progress_callback(&self) -> SpotifyProgressCallback {
+        let sink = Arc::clone(&self.sink);
+        Arc::new(move |progress: SpotifyImportProgress| {
+            sink.emit_spotify_progress(&progress);
+        })
+    }
+
+    fn build_spotify_import_result(
+        detail: PlaylistDetail,
+        matched: MatchedSpotifyPlaylist,
+    ) -> SpotifyImportResult {
+        let pos_by_id: std::collections::HashMap<&str, usize> = detail
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id.as_str(), i))
+            .collect();
+        let mut matches = Vec::with_capacity(matched.matched_items.len());
+        let mut seen_pos = std::collections::HashSet::new();
+        let mut low_confidence_count = 0usize;
+        for item in matched.matched_items {
+            let Some(&position) = pos_by_id.get(item.track.id.as_str()) else {
+                continue;
+            };
+            if !seen_pos.insert(position) {
+                continue;
+            }
+            if item.confidence == MatchConfidence::Low {
+                low_confidence_count += 1;
+            }
+            matches.push(SpotifyMatchEntry {
+                position,
+                source_title: item.source.title,
+                source_artists: item.source.artists,
+                source_duration_secs: item.source.duration_secs,
+                matched_track: item.track,
+                score: item.score,
+                confidence: item.confidence,
+                alternatives: item.alternatives,
+            });
         }
-        let detail = self.db.get_playlist_detail(&created.id).map_err(map_err)?;
+        matches.sort_by_key(|m| m.position);
         let matched_count = detail.tracks.len();
-        Ok(SpotifyImportResult {
+        SpotifyImportResult {
             detail,
             source_total: matched.source_total,
             matched_count,
             skipped_tracks: matched.skipped_tracks,
             truncated_at_limit: matched.truncated_at_limit,
-        })
+            entity_kind: matched.kind,
+            matches,
+            low_confidence_count,
+            skipped_items: matched.skipped_items,
+        }
+    }
+
+    fn spotify_description(kind: SpotifyEntityKind) -> &'static str {
+        match kind {
+            SpotifyEntityKind::Album => "Imported Spotify album (matched via YouTube Music)",
+            SpotifyEntityKind::Artist => "Imported Spotify artist top tracks (matched via YouTube Music)",
+            SpotifyEntityKind::Track => "Imported Spotify track (matched via YouTube Music)",
+            SpotifyEntityKind::Csv => "Imported from Spotify CSV (matched via YouTube Music)",
+            SpotifyEntityKind::Playlist => "Imported from Spotify (matched via YouTube Music)",
+        }
+    }
+
+    fn persist_matched_spotify(
+        &self,
+        matched: MatchedSpotifyPlaylist,
+        playlist_name: Option<String>,
+    ) -> Result<SpotifyImportResult, String> {
+        let final_name = playlist_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| matched.name.clone());
+        let created = self
+            .db
+            .create_playlist(&final_name, Some(Self::spotify_description(matched.kind)))
+            .map_err(map_err)?;
+        let synced_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if let Some(ref sid) = matched.source_id {
+            let target = SpotifyTarget {
+                kind: matched.kind,
+                id: sid.clone(),
+            };
+            if let Some(kind_str) = target.source_kind_str() {
+                self.db
+                    .set_playlist_source(&created.id, kind_str, sid, Some(synced_at))
+                    .map_err(map_err)?;
+            }
+        }
+        self.db
+            .replace_playlist_tracks(&created.id, &matched.tracks, matched.source_id.as_ref().map(|_| synced_at))
+            .map_err(map_err)?;
+        let detail = self.db.get_playlist_detail(&created.id).map_err(map_err)?;
+        let result = Self::build_spotify_import_result(detail, matched);
+        self.sink.emit_spotify_progress(&SpotifyImportProgress {
+            phase: "done".to_string(),
+            completed: result.source_total,
+            total: result.source_total,
+            label: None,
+            playlist_name: Some(result.detail.playlist.name.clone()),
+        });
+        Ok(result)
+    }
+
+    pub async fn import_spotify_playlist(
+        &self,
+        url_or_id: String,
+        playlist_name: Option<String>,
+    ) -> Result<SpotifyImportResult, String> {
+        let cb = self.spotify_progress_callback();
+        let matched = self
+            .yt
+            .import_spotify_url_with_progress(&url_or_id, Some(cb))
+            .await
+            .map_err(map_err)?;
+        self.persist_matched_spotify(matched, playlist_name)
+    }
+
+    pub async fn import_spotify_csv(
+        &self,
+        csv_content: String,
+        playlist_name: Option<String>,
+    ) -> Result<SpotifyImportResult, String> {
+        let cb = self.spotify_progress_callback();
+        let matched = self
+            .yt
+            .import_spotify_csv_with_progress(&csv_content, playlist_name.as_deref(), Some(cb))
+            .await
+            .map_err(map_err)?;
+        self.persist_matched_spotify(matched, playlist_name)
+    }
+
+    pub async fn sync_spotify_playlist(
+        &self,
+        playlist_id: String,
+    ) -> Result<SpotifyImportResult, String> {
+        let existing = self.db.get_playlist_detail(&playlist_id).map_err(map_err)?;
+        let (Some(kind_str), Some(source_id)) = (
+            existing.playlist.source_kind.as_deref(),
+            existing.playlist.source_id.as_deref(),
+        ) else {
+            return Err("This playlist is not linked to a Spotify source.".to_string());
+        };
+        let target = SpotifyTarget::from_source_pair(kind_str, source_id)
+            .ok_or_else(|| "This playlist's Spotify link cannot be re-synced.".to_string())?;
+        let cb = self.spotify_progress_callback();
+        let matched = self
+            .yt
+            .import_spotify_target_with_progress(target, Some(cb))
+            .await
+            .map_err(map_err)?;
+        let synced_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.db
+            .replace_playlist_tracks(&playlist_id, &matched.tracks, Some(synced_at))
+            .map_err(map_err)?;
+        let detail = self.db.get_playlist_detail(&playlist_id).map_err(map_err)?;
+        let result = Self::build_spotify_import_result(detail, matched);
+        self.sink.emit_spotify_progress(&SpotifyImportProgress {
+            phase: "done".to_string(),
+            completed: result.source_total,
+            total: result.source_total,
+            label: None,
+            playlist_name: Some(result.detail.playlist.name.clone()),
+        });
+        Ok(result)
     }
 
     pub async fn play_track(
@@ -881,9 +1123,9 @@ impl TunifyEngine {
         *self
             .pending_resume_seek
             .lock()
-            .expect("pending resume seek mutex") = None;
+            .unwrap_or_else(|e| e.into_inner()) = None;
         {
-            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(items) = queue {
                 let idx = start_index.unwrap_or(0);
                 q.set_queue(items, idx);
@@ -892,6 +1134,21 @@ impl TunifyEngine {
             }
         }
         self.play_track_internal(track, false).await
+    }
+
+    pub async fn jump_to_queue_index(
+        self: &Arc<Self>,
+        index: usize,
+        emit_sabr_event: bool,
+    ) -> Result<PlaybackDispatch, String> {
+        *lock_unpoisoned(&self.pending_resume_seek) = None;
+        let chosen = {
+            let mut q = lock_unpoisoned(&self.queue);
+            q.jump_to(index)
+                .cloned()
+                .ok_or_else(|| "Invalid queue index".to_string())?
+        };
+        self.play_track_internal(chosen, emit_sabr_event).await
     }
 
     pub async fn replace_queue_preserving_current(
@@ -908,12 +1165,12 @@ impl TunifyEngine {
         }
 
         let (tracks, idx) = {
-            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.set_queue(items, 0);
             (q.tracks().to_vec(), q.current_index())
         };
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.queue = tracks;
             pb.queue_index = idx;
             pb.clone()
@@ -934,7 +1191,7 @@ impl TunifyEngine {
         let still_active = self
             .playback
             .lock()
-            .expect("playback mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .current_track
             .as_ref()
             .map(|t| t.id.as_str())
@@ -943,13 +1200,14 @@ impl TunifyEngine {
             return Ok(self
                 .playback
                 .lock()
-                .expect("playback mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .clone());
         }
 
         let audio_source = if self.audio.takes_ephemeral_bytes() {
             if let Some((_ext, bytes)) = self.proxy.take_ephemeral(&track.id).await {
-                Some(PlaybackAudioSource::EphemeralBytes(bytes.to_vec()))
+                // `Vec::from(Bytes)` reclaims the backing buffer without copying when uniquely owned.
+                Some(PlaybackAudioSource::EphemeralBytes(Vec::from(bytes)))
             } else {
                 self.cache
                     .find_cached(&track.id)
@@ -964,7 +1222,7 @@ impl TunifyEngine {
         };
 
         let Some(audio_source) = audio_source else {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.status = PlaybackStatus::Error;
             pb.error = Some("Audio download did not reach local cache".to_string());
             let snap = pb.clone();
@@ -997,7 +1255,7 @@ impl TunifyEngine {
         message: String,
     ) -> Result<PlaybackState, String> {
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             if pb.current_track.as_ref().map(|t| t.id.as_str()) == Some(track_id.as_str()) {
                 pb.status = PlaybackStatus::Error;
                 pb.error = Some(message);
@@ -1010,7 +1268,7 @@ impl TunifyEngine {
 
     pub async fn toggle_play_pause(self: &Arc<Self>) -> Result<PlaybackState, String> {
         let (current_status, needs_load) = {
-            let pb = self.playback.lock().expect("playback mutex poisoned");
+            let pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             (
                 pb.status,
                 if pb.status == PlaybackStatus::Paused && pb.stream_info.is_none() {
@@ -1027,7 +1285,7 @@ impl TunifyEngine {
             *self
                 .pending_resume_seek
                 .lock()
-                .expect("pending resume seek mutex") = Some((track.id.clone(), resume_pos));
+                .unwrap_or_else(|e| e.into_inner()) = Some((track.id.clone(), resume_pos));
             let dispatch = self.play_track_internal(track, true).await?;
             return Ok(dispatch.state);
         }
@@ -1035,20 +1293,20 @@ impl TunifyEngine {
         let snap = match current_status {
             PlaybackStatus::Playing => {
                 self.audio.pause();
-                let mut pb = self.playback.lock().expect("playback mutex poisoned");
+                let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
                 pb.status = PlaybackStatus::Paused;
                 pb.clone()
             }
             PlaybackStatus::Paused => {
                 self.audio.play();
-                let mut pb = self.playback.lock().expect("playback mutex poisoned");
+                let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
                 pb.status = PlaybackStatus::Playing;
                 pb.clone()
             }
             _ => self
                 .playback
                 .lock()
-                .expect("playback mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .clone(),
         };
         if current_status == PlaybackStatus::Playing {
@@ -1062,7 +1320,7 @@ impl TunifyEngine {
         *self
             .pending_resume_seek
             .lock()
-            .expect("pending resume seek mutex") = None;
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.advance_queue(true, false).await
     }
 
@@ -1070,9 +1328,9 @@ impl TunifyEngine {
         *self
             .pending_resume_seek
             .lock()
-            .expect("pending resume seek mutex") = None;
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let prev = {
-            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.previous().cloned()
         };
         if let Some(track) = prev {
@@ -1082,7 +1340,7 @@ impl TunifyEngine {
             let snap = self
                 .playback
                 .lock()
-                .expect("playback mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .clone();
             Ok(PlaybackDispatch {
                 state: snap,
@@ -1098,14 +1356,14 @@ impl TunifyEngine {
         let has_stream = self
             .playback
             .lock()
-            .expect("playback mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .stream_info
             .is_some();
         if has_stream {
             self.audio.seek(clamped);
         }
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.position_secs = clamped;
             pb.clone()
         };
@@ -1118,7 +1376,7 @@ impl TunifyEngine {
         let clamped = volume.clamp(0.0, 1.0);
         self.audio.set_volume(clamped);
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.volume = clamped;
             pb.clone()
         };
@@ -1129,12 +1387,12 @@ impl TunifyEngine {
 
     pub async fn toggle_shuffle(&self) -> Result<PlaybackState, String> {
         let (shuffle, tracks, idx) = {
-            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let s = q.toggle_shuffle();
             (s, q.tracks().to_vec(), q.current_index())
         };
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.shuffle = shuffle;
             pb.queue = tracks;
             pb.queue_index = idx;
@@ -1149,10 +1407,10 @@ impl TunifyEngine {
         let repeat = self
             .queue
             .lock()
-            .expect("queue mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .cycle_repeat();
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.repeat = repeat;
             pb.clone()
         };
@@ -1167,7 +1425,7 @@ impl TunifyEngine {
         play_next: bool,
     ) -> Result<PlaybackState, String> {
         let (tracks, idx) = {
-            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if play_next {
                 q.enqueue_next(track);
             } else {
@@ -1176,7 +1434,7 @@ impl TunifyEngine {
             (q.tracks().to_vec(), q.current_index())
         };
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.queue = tracks;
             pb.queue_index = idx;
             pb.clone()
@@ -1188,12 +1446,12 @@ impl TunifyEngine {
 
     pub async fn remove_from_queue(&self, index: usize) -> Result<PlaybackState, String> {
         let (tracks, idx) = {
-            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.remove_at(index);
             (q.tracks().to_vec(), q.current_index())
         };
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.queue = tracks;
             pb.queue_index = idx;
             pb.clone()
@@ -1209,12 +1467,12 @@ impl TunifyEngine {
         to_index: usize,
     ) -> Result<PlaybackState, String> {
         let (tracks, idx) = {
-            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.move_track(from_index, to_index);
             (q.tracks().to_vec(), q.current_index())
         };
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.queue = tracks;
             pb.queue_index = idx;
             pb.clone()
@@ -1228,14 +1486,14 @@ impl TunifyEngine {
         *self
             .pending_resume_seek
             .lock()
-            .expect("pending resume seek mutex") = None;
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.audio.stop();
         {
-            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.clear();
         }
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.status = PlaybackStatus::Stopped;
             pb.current_track = None;
             pb.stream_info = None;
@@ -1254,7 +1512,7 @@ impl TunifyEngine {
     pub fn get_playback_state(&self) -> PlaybackState {
         self.playback
             .lock()
-            .expect("playback mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -1273,7 +1531,7 @@ impl TunifyEngine {
         let mut updated_track: Option<Track> = None;
         let mut should_emit = false;
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = position_secs {
                 if pos.is_finite() && pos >= 0.0 {
                     pb.position_secs = pos;
@@ -1368,6 +1626,18 @@ impl TunifyEngine {
             .map_err(map_err)
     }
 
+    pub async fn replace_playlist_track(
+        &self,
+        playlist_id: String,
+        position: usize,
+        track: Track,
+    ) -> Result<PlaylistDetail, String> {
+        self.db
+            .replace_playlist_track_at(&playlist_id, position, &track)
+            .map_err(map_err)?;
+        self.db.get_playlist_detail(&playlist_id).map_err(map_err)
+    }
+
     pub async fn export_library_json(&self) -> Result<String, String> {
         let export = self.db.export_library().map_err(map_err)?;
         serde_json::to_string_pretty(&export).map_err(map_err)
@@ -1382,7 +1652,7 @@ impl TunifyEngine {
         self.incognito.store(enabled, Ordering::Relaxed);
         self.proxy.set_incognito(enabled).await;
         let snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.incognito = enabled;
             pb.clone()
         };
@@ -1407,8 +1677,14 @@ impl TunifyEngine {
         settings: AppSettings,
         nvidia_api_key: Option<String>,
     ) -> Result<AppSettings, String> {
-        self.db.save_settings(&settings).map_err(map_err)?;
-        self.proxy.set_max_cache_mb(settings.cache_max_mb).await;
+        let mut clean_settings = settings;
+        clean_settings.eq = clean_settings.eq.clamped();
+        if !clean_settings.ai_endpoint.trim().is_empty() {
+            validate_ai_endpoint(&clean_settings.ai_endpoint)?;
+        }
+        self.db.save_settings(&clean_settings).map_err(map_err)?;
+        self.audio.set_eq(&clean_settings.eq);
+        self.proxy.set_max_cache_mb(clean_settings.cache_max_mb).await;
         if let Some(key) = nvidia_api_key {
             let trimmed = key.trim();
             if !trimmed.is_empty() {
@@ -1428,7 +1704,7 @@ impl TunifyEngine {
         let active_stream = self
             .playback
             .lock()
-            .expect("playback mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .stream_info
             .clone();
         let (cache_bytes, cached_tracks) = self.cache.stats();
@@ -1460,16 +1736,16 @@ impl TunifyEngine {
         *self
             .pending_resume_seek
             .lock()
-            .expect("pending resume seek mutex") = None;
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.audio.stop();
         {
-            let mut q = self.queue.lock().expect("queue mutex poisoned");
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.set_queue(Vec::new(), 0);
         }
         self.incognito.store(false, Ordering::Relaxed);
         self.proxy.set_incognito(false).await;
         let pb_snap = {
-            let mut pb = self.playback.lock().expect("playback mutex poisoned");
+            let mut pb = self.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.status = PlaybackStatus::Stopped;
             pb.current_track = None;
             pb.position_secs = 0.0;
@@ -1487,12 +1763,42 @@ impl TunifyEngine {
         self.cache.clear().map_err(map_err)?;
         self.db.reset_all_data().map_err(map_err)?;
         let defaults = self.db.load_settings().map_err(map_err)?;
+        self.audio.set_eq(&defaults.eq);
         self.proxy.set_max_cache_mb(defaults.cache_max_mb).await;
         Ok((defaults, pb_snap))
     }
 
+    async fn search_first_tracks_bounded(
+        &self,
+        queries: Vec<String>,
+        max_concurrency: usize,
+    ) -> Vec<Track> {
+        let sem = Arc::new(Semaphore::new(max_concurrency.max(1)));
+        let mut set = JoinSet::new();
+        for (idx, query) in queries.into_iter().enumerate() {
+            let permit = Arc::clone(&sem);
+            let yt = self.yt.clone();
+            set.spawn(async move {
+                let Ok(_guard) = permit.acquire_owned().await else {
+                    return None;
+                };
+                let found = yt.search_tracks(&query).await.ok()?;
+                found.into_iter().next().map(|t| (idx, t))
+            });
+        }
+        let mut ordered = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(item)) = res {
+                ordered.push(item);
+            }
+        }
+        ordered.sort_by_key(|(idx, _)| *idx);
+        ordered.into_iter().map(|(_, t)| t).collect()
+    }
+
     pub async fn ai_test_connection(&self) -> Result<String, String> {
         let settings = self.db.load_settings().map_err(map_err)?;
+        validate_ai_endpoint(&settings.ai_endpoint)?;
         let key = self.db.get_nvidia_api_key().map_err(map_err)?;
         self.ai
             .test_connection(&settings, key.as_deref())
@@ -1502,6 +1808,7 @@ impl TunifyEngine {
 
     pub async fn ai_generate_playlist(&self, prompt: String) -> Result<AiPlaylistResponse, String> {
         let settings = self.db.load_settings().map_err(map_err)?;
+        validate_ai_endpoint(&settings.ai_endpoint)?;
         let key = self.db.get_nvidia_api_key().map_err(map_err)?;
         let suggestion = self
             .ai
@@ -1509,26 +1816,23 @@ impl TunifyEngine {
             .await
             .map_err(map_err)?;
 
-        let mut tracks = Vec::new();
-        for query in suggestion.search_queries.iter().take(10) {
-            if let Ok(found) = self.yt.search_tracks(query).await {
-                if let Some(first) = found.into_iter().next() {
-                    tracks.push(first);
-                }
-            }
-        }
+        let queries: Vec<String> = suggestion
+            .search_queries
+            .iter()
+            .take(10)
+            .cloned()
+            .collect();
+        let tracks = self
+            .search_first_tracks_bounded(queries, MAX_AI_SEARCH_CONCURRENCY)
+            .await;
         Ok(AiPlaylistResponse { suggestion, tracks })
     }
 
     pub async fn ai_suggest_next(&self, count: Option<usize>) -> Result<Vec<Track>, String> {
         let settings = self.db.load_settings().map_err(map_err)?;
+        validate_ai_endpoint(&settings.ai_endpoint)?;
         let key = self.db.get_nvidia_api_key().map_err(map_err)?;
-        let mut seed = self
-            .queue
-            .lock()
-            .expect("queue mutex poisoned")
-            .tracks()
-            .to_vec();
+        let mut seed = lock_unpoisoned(&self.queue).tracks().to_vec();
         if seed.is_empty() {
             seed = self.db.list_history(8).map_err(map_err)?;
         }
@@ -1538,15 +1842,9 @@ impl TunifyEngine {
             .await
             .map_err(map_err)?;
 
-        let mut out = Vec::new();
-        for q in queries {
-            if let Ok(found) = self.yt.search_tracks(&q).await {
-                if let Some(first) = found.into_iter().next() {
-                    out.push(first);
-                }
-            }
-        }
-        Ok(out)
+        Ok(self
+            .search_first_tracks_bounded(queries, MAX_AI_SEARCH_CONCURRENCY)
+            .await)
     }
 
     pub async fn ai_analyze_lyrics(
@@ -1556,6 +1854,7 @@ impl TunifyEngine {
         target_language: Option<String>,
     ) -> Result<String, String> {
         let settings = self.db.load_settings().map_err(map_err)?;
+        validate_ai_endpoint(&settings.ai_endpoint)?;
         let key = self.db.get_nvidia_api_key().map_err(map_err)?;
         self.ai
             .analyze_or_translate_lyrics(
@@ -1574,6 +1873,30 @@ impl TunifyEngine {
     }
 
     pub async fn check_for_update(&self) -> Result<UpdateInfo, String> {
-        updater::check_github_release(&self.app_version).await
+        let channel = self
+            .db
+            .load_settings()
+            .map(|s| s.update_channel)
+            .unwrap_or_default();
+        updater::check_github_release_with_channel(&self.app_version, channel).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_ai_endpoint_scheme_and_loopback() {
+        assert!(validate_ai_endpoint("https://integrate.api.nvidia.com/v1/chat/completions").is_ok());
+        assert!(validate_ai_endpoint("http://127.0.0.1:11434/v1/chat/completions").is_ok());
+        assert!(validate_ai_endpoint("http://localhost:8080/v1").is_ok());
+        assert!(validate_ai_endpoint("http://[::1]:8080/v1").is_ok());
+
+        assert!(validate_ai_endpoint("http://integrate.api.nvidia.com/v1").is_err());
+        assert!(validate_ai_endpoint("http://evil.example/api").is_err());
+        assert!(validate_ai_endpoint("https://user:pass@example.com/api").is_err());
+        assert!(validate_ai_endpoint("file:///etc/passwd").is_err());
+        assert!(validate_ai_endpoint("").is_err());
     }
 }

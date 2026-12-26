@@ -1,8 +1,12 @@
-import type { AudioLevel, Track } from "@tunify/shared-types";
+import type { AudioLevel, EqSettings, Track } from "@tunify/shared-types";
+
+const EQ_BANDS_HZ = [60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000];
 
 export interface WebAudioCallbacks {
   onPositionTick: (positionSecs: number, durationSecs: number) => void;
   onAudioLevel: (lvl: AudioLevel) => void;
+  onPlaying?: () => void;
+  onPaused?: () => void;
   onEnded: () => void;
   onError: (message: string) => void;
   onPlayCommand: () => void;
@@ -39,14 +43,37 @@ export class WebAudioPlayer {
   private audioCtx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private sourceNode: MediaElementAudioSourceNode | null = null;
+  private preampNode: GainNode | null = null;
+  private eqFilters: BiquadFilterNode[] = [];
+  private pannerNode: StereoPannerNode | null = null;
+  private eqState: EqSettings = {
+    enabled: false,
+    preamp_db: 0,
+    bands_db: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    balance: 0,
+    mono: false,
+  };
   private freqBins: Uint8Array<ArrayBuffer> | null = null;
+  private bandScratch: number[] = Array.from({ length: 16 }, () => 0);
   private levelRafId: number | null = null;
   private positionTimer: ReturnType<typeof setInterval> | null = null;
   private peakHold = 0;
   private mseSeq = 0;
   private mseSession: MseSession | null = null;
+  private visibilityBound = false;
 
-  constructor(private readonly callbacks: WebAudioCallbacks) {}
+  constructor(private readonly callbacks: WebAudioCallbacks) {
+    if (typeof document !== "undefined" && !this.visibilityBound) {
+      this.visibilityBound = true;
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          this.stopMeter();
+        } else if (this.audio && !this.audio.paused) {
+          this.startMeter();
+        }
+      });
+    }
+  }
 
   private ensureAudioElement(): HTMLAudioElement {
     if (this.audio) return this.audio;
@@ -67,15 +94,19 @@ export class WebAudioPlayer {
     });
 
     el.addEventListener("play", () => {
-      this.startMeter();
+      if (typeof document === "undefined" || !document.hidden) {
+        this.startMeter();
+      }
       this.startPositionTicker();
       this.updateMediaSessionState("playing");
+      this.callbacks.onPlaying?.();
     });
 
     el.addEventListener("pause", () => {
       this.stopMeter();
       this.stopPositionTicker();
       this.updateMediaSessionState("paused");
+      this.callbacks.onPaused?.();
     });
 
     this.registerMediaSessionHandlers();
@@ -99,17 +130,81 @@ export class WebAudioPlayer {
     if (!this.sourceNode) {
       try {
         this.sourceNode = this.audioCtx.createMediaElementSource(el);
+        this.preampNode = this.audioCtx.createGain();
+        this.eqFilters = EQ_BANDS_HZ.map((hz) => {
+          const f = this.audioCtx!.createBiquadFilter();
+          f.type = "peaking";
+          f.frequency.value = hz;
+          f.Q.value = 1.4;
+          f.gain.value = 0;
+          return f;
+        });
+        this.pannerNode = this.audioCtx.createStereoPanner();
+        const limiter = this.audioCtx.createDynamicsCompressor();
+        limiter.threshold.value = -1;
+        limiter.knee.value = 2;
+        limiter.ratio.value = 20;
+        limiter.attack.value = 0.0015;
+        limiter.release.value = 0.1;
+
         this.analyser = this.audioCtx.createAnalyser();
-        this.analyser.fftSize = 256;
+        this.analyser.fftSize = 512;
         this.analyser.smoothingTimeConstant = 0.72;
-        this.sourceNode.connect(this.analyser);
+
+        let tail: AudioNode = this.sourceNode;
+        tail.connect(this.preampNode);
+        tail = this.preampNode;
+        for (const f of this.eqFilters) {
+          tail.connect(f);
+          tail = f;
+        }
+        tail.connect(this.pannerNode);
+        this.pannerNode.connect(limiter);
+        limiter.connect(this.analyser);
         this.analyser.connect(this.audioCtx.destination);
         this.freqBins = new Uint8Array(
           new ArrayBuffer(this.analyser.frequencyBinCount),
         );
+        this.applyEqGraph();
       } catch {
         this.analyser = null;
       }
+    }
+  }
+
+  setEq(eq?: EqSettings): void {
+    if (!eq) return;
+    this.eqState = {
+      enabled: Boolean(eq.enabled),
+      preamp_db: Number.isFinite(eq.preamp_db) ? Math.max(-12, Math.min(12, eq.preamp_db)) : 0,
+      bands_db: EQ_BANDS_HZ.map((_, i) => {
+        const v = eq.bands_db?.[i] ?? 0;
+        return Number.isFinite(v) ? Math.max(-12, Math.min(12, v)) : 0;
+      }),
+      balance: Number.isFinite(eq.balance) ? Math.max(-1, Math.min(1, eq.balance)) : 0,
+      mono: Boolean(eq.mono),
+      preset: eq.preset,
+    };
+    this.applyEqGraph();
+  }
+
+  private applyEqGraph(): void {
+    if (!this.audioCtx) return;
+    const t = this.audioCtx.currentTime;
+    if (this.preampNode) {
+      const gain = this.eqState.enabled ? Math.pow(10, this.eqState.preamp_db / 20) : 1;
+      this.preampNode.gain.setTargetAtTime(gain, t, 0.015);
+    }
+    this.eqFilters.forEach((f, idx) => {
+      const db = this.eqState.enabled ? (this.eqState.bands_db[idx] ?? 0) : 0;
+      f.gain.setTargetAtTime(db, t, 0.015);
+    });
+    if (this.pannerNode) {
+      this.pannerNode.pan.setTargetAtTime(this.eqState.balance, t, 0.015);
+    }
+    if (this.preampNode) {
+      this.preampNode.channelCountMode = this.eqState.mono ? "explicit" : "max";
+      this.preampNode.channelCount = this.eqState.mono ? 1 : 2;
     }
   }
 
@@ -414,8 +509,9 @@ export class WebAudioPlayer {
 
   private startMeter(): void {
     if (this.levelRafId !== null) return;
+    if (typeof document !== "undefined" && document.hidden) return;
     const tick = () => {
-      if (!this.audio || this.audio.paused) {
+      if (!this.audio || this.audio.paused || (typeof document !== "undefined" && document.hidden)) {
         this.levelRafId = null;
         return;
       }
@@ -435,10 +531,27 @@ export class WebAudioPlayer {
         const level = Math.min(1, (sum / len) * 1.8);
         const bass = Math.min(1, (bassSum / bassCount) * 1.5);
         this.peakHold = Math.max(maxVal, this.peakHold * 0.94);
+
+        const bandCount = 16;
+        const minBin = 1;
+        const maxBin = Math.max(2, len - 1);
+        for (let b = 0; b < bandCount; b++) {
+          const t0 = b / bandCount;
+          const t1 = (b + 1) / bandCount;
+          const b0 = Math.floor(minBin * Math.pow(maxBin / minBin, t0));
+          const b1 = Math.max(b0 + 1, Math.ceil(minBin * Math.pow(maxBin / minBin, t1)));
+          let peak = 0;
+          for (let k = Math.min(b0, len - 1); k < Math.min(b1, len); k++) {
+            if (this.freqBins[k] > peak) peak = this.freqBins[k];
+          }
+          this.bandScratch[b] = Math.min(1, (peak / 255) * (1 + (b / bandCount) * 0.45));
+        }
+
         this.callbacks.onAudioLevel({
           level,
           bass,
           peak: Math.min(1, this.peakHold),
+          bands: this.bandScratch.slice(),
         });
       }
       this.levelRafId = requestAnimationFrame(tick);

@@ -1,14 +1,18 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tunify_core::{AiLogEntry, AiPlaylistSuggestion, AppSettings, Track};
+use tunify_core::{
+    AiLogEntry, AiPlaylistSuggestion, AppSettings, Track, validate_ai_endpoint,
+};
 use uuid::Uuid;
 
 const MAX_LOG_ENTRIES: usize = 100;
+const MAX_ERROR_BODY_BYTES: usize = 2048;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Error)]
 pub enum AiError {
@@ -85,7 +89,8 @@ impl Default for NvidiaNimClient {
 impl NvidiaNimClient {
     pub fn new() -> Self {
         let http = Client::builder()
-            .user_agent("Tunify/0.1")
+            .user_agent("Tunify/1.5")
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .expect("reqwest client build failed");
         Self {
@@ -97,14 +102,14 @@ impl NvidiaNimClient {
     pub fn logs(&self) -> Vec<AiLogEntry> {
         self.logs
             .lock()
-            .expect("ai log mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .cloned()
             .collect()
     }
 
     pub fn clear_logs(&self) {
-        self.logs.lock().expect("ai log mutex poisoned").clear();
+        self.logs.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub async fn test_connection(
@@ -247,6 +252,8 @@ impl NvidiaNimClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or(AiError::MissingApiKey)?;
+        let endpoint = validate_ai_endpoint(&settings.ai_endpoint)
+            .map_err(|e| AiError::InvalidResponse(format!("invalid AI endpoint: {e}")))?;
 
         let started = Instant::now();
         let preview = truncate_preview(user_prompt, 120);
@@ -269,7 +276,7 @@ impl NvidiaNimClient {
 
         let response = self
             .http
-            .post(&settings.ai_endpoint)
+            .post(&endpoint)
             .bearer_auth(key)
             .json(&payload)
             .send()
@@ -281,7 +288,7 @@ impl NvidiaNimClient {
             Ok(resp) => {
                 let status = resp.status();
                 if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = read_capped_error_body(resp, MAX_ERROR_BODY_BYTES).await;
                     self.push_log(
                         &settings.ai_model,
                         feature,
@@ -338,7 +345,7 @@ impl NvidiaNimClient {
         latency_ms: u64,
         tokens_used: Option<u64>,
     ) {
-        let mut logs = self.logs.lock().expect("ai log mutex poisoned");
+        let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
         if logs.len() >= MAX_LOG_ENTRIES {
             logs.pop_front();
         }
@@ -358,6 +365,22 @@ impl NvidiaNimClient {
     }
 }
 
+async fn read_capped_error_body(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn truncate_preview(input: &str, max_chars: usize) -> String {
     let clean = input.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out: String = clean.chars().take(max_chars).collect();
@@ -373,6 +396,7 @@ pub fn strip_reasoning(raw: &str) -> String {
         if let Some(end) = text[start..].find("</think>") {
             text.replace_range(start..start + end + "</think>".len(), "");
         } else {
+            text.truncate(start);
             break;
         }
     }
@@ -383,6 +407,8 @@ pub fn extract_json_object(raw: &str) -> Result<&str> {
     let cleaned = raw.trim();
     let search_slice = if let Some(end_think) = cleaned.rfind("</think>") {
         cleaned[end_think + "</think>".len()..].trim()
+    } else if let Some(open_think) = cleaned.find("<think>") {
+        cleaned[..open_think].trim()
     } else {
         cleaned
     };
@@ -390,15 +416,38 @@ pub fn extract_json_object(raw: &str) -> Result<&str> {
     let start = search_slice
         .find('{')
         .ok_or_else(|| AiError::InvalidResponse("no JSON object found".to_string()))?;
-    let end = search_slice
-        .rfind('}')
-        .ok_or_else(|| AiError::InvalidResponse("unterminated JSON object".to_string()))?;
-    if end < start {
-        return Err(AiError::InvalidResponse(
-            "malformed JSON bounds".to_string(),
-        ));
+
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    for (rel_idx, ch) in search_slice[start..].char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let end = start + rel_idx + ch.len_utf8();
+                    return Ok(&search_slice[start..end]);
+                }
+            }
+            _ => {}
+        }
     }
-    Ok(&search_slice[start..=end])
+
+    Err(AiError::InvalidResponse(
+        "unterminated JSON object".to_string(),
+    ))
 }
 
 #[cfg(test)]
@@ -425,5 +474,38 @@ mod tests {
         let parsed: AiPlaylistSuggestion = serde_json::from_str(slice).unwrap();
         assert_eq!(parsed.playlist_name, "Late Rain");
         assert_eq!(parsed.search_queries.len(), 1);
+    }
+
+    #[test]
+    fn strip_reasoning_handles_unclosed_think_tag() {
+        assert_eq!(
+            strip_reasoning("Answer: OK <think>internal chain of thought"),
+            "Answer: OK"
+        );
+        assert_eq!(strip_reasoning("<think>unterminated"), "");
+        assert_eq!(strip_reasoning("<think>a</think> hi <think>b"), "hi");
+    }
+
+    #[test]
+    fn extract_json_handles_trailing_braces_and_string_braces() {
+        let sample = "Here is the JSON: {\"playlist_name\":\"Late } Rain \\\"Mix\\\"\",\"description\":\"Calm {vibes}\",\"search_queries\":[\"Artist - Song\"]} Hope this helps }";
+        let slice = extract_json_object(sample).unwrap();
+        let parsed: AiPlaylistSuggestion = serde_json::from_str(slice).unwrap();
+        assert_eq!(parsed.playlist_name, "Late } Rain \"Mix\"");
+        assert_eq!(parsed.description, "Calm {vibes}");
+    }
+
+    #[tokio::test]
+    async fn rejects_insecure_ai_endpoint_before_sending_key() {
+        let client = NvidiaNimClient::new();
+        let mut settings = AppSettings::default();
+        settings.ai_enabled = true;
+        settings.ai_endpoint = "http://attacker.example.com/v1/chat".to_string();
+        let err = client
+            .test_connection(&settings, Some("nvapi-secret"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AiError::InvalidResponse(_)));
+        assert!(client.logs().is_empty());
     }
 }

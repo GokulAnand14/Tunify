@@ -1,6 +1,6 @@
 {
   "name": "@tunify/mobile",
-  "version": "1.0.0-beta",
+  "version": "1.5.0-beta",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,7 @@
     "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit",
     "cap:sync": "pnpm build && cap sync android",
     "rust:android": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-rust-android.ps1",
-    "android:build": "pnpm rust:android && pnpm cap:sync && cd android && .\\gradlew.bat assembleDebug",
+    "android:build": "powershell -NoProfile -Command \"$env:TUNIFY_RUST_PROFILE='release'; pnpm rust:android; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; pnpm cap:sync; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Push-Location android; .\\gradlew.bat assembleDebug; $c = $LASTEXITCODE; Pop-Location; exit $c\"",
     "android:run": "pnpm rust:android && pnpm cap:sync && cap run android"
   },
   "dependencies": {

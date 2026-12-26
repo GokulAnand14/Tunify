@@ -9,15 +9,23 @@ import type {
   Playlist,
   PlaylistDetail,
   SearchSuggestions,
+  SpotifyImportProgress,
   SpotifyImportResult,
   Track,
   TransparencySnapshot,
   UpdateDownloadProgress,
   UpdateInfo,
 } from "@tunify/shared-types";
-import { getTunifyTransport } from "./bridge";
+import { getTunifyTransport, isSafeExternalUrl } from "./bridge";
+
+function normalizeVersionStr(raw: string): string {
+  return raw.trim().replace(/^[vV]/, "").split("+")[0] ?? "";
+}
 
 export async function openExternalUrl(url: string): Promise<void> {
+  if (!isSafeExternalUrl(url)) {
+    throw new Error("Blocked unsafe external URL");
+  }
   return getTunifyTransport().openExternalUrl(url);
 }
 
@@ -54,6 +62,10 @@ export const tunifyApi = {
     invoke<PlaylistDetail>("import_youtube_playlist", { urlOrId, playlistName }),
   importSpotifyPlaylist: (urlOrId: string, playlistName?: string) =>
     invoke<SpotifyImportResult>("import_spotify_playlist", { urlOrId, playlistName }),
+  importSpotifyCsv: (csvContent: string, playlistName?: string) =>
+    invoke<SpotifyImportResult>("import_spotify_csv", { csvContent, playlistName }),
+  syncSpotifyPlaylist: (playlistId: string) =>
+    invoke<SpotifyImportResult>("sync_spotify_playlist", { playlistId }),
 
   playTrack: (track: Track, queue?: Track[], startIndex?: number) =>
     invoke<PlaybackDispatch>("play_track", { track, queue, startIndex }),
@@ -108,6 +120,8 @@ export const tunifyApi = {
     invoke<void>("add_track_to_playlist", { playlistId, track }),
   removeTrackFromPlaylist: (playlistId: string, position: number) =>
     invoke<void>("remove_track_from_playlist", { playlistId, position }),
+  replacePlaylistTrack: (playlistId: string, position: number, track: Track) =>
+    invoke<PlaylistDetail>("replace_playlist_track", { playlistId, position, track }),
 
   exportLibraryJson: () => invoke<string>("export_library_json"),
   importLibraryJson: (json: string) => invoke<number>("import_library_json", { json }),
@@ -135,23 +149,86 @@ export const tunifyApi = {
   getAppVersion: () => invoke<string>("get_app_version"),
   checkForUpdate: async (): Promise<UpdateInfo> => {
     const transport = getTunifyTransport();
+    let info: UpdateInfo | null = null;
+    let apiErr: unknown = null;
+    try {
+      info = await invoke<UpdateInfo>("check_for_update");
+    } catch (err) {
+      apiErr = err;
+    }
+
     if (transport.checkForDesktopUpdate) {
-      try {
+      if (!info) {
+        // Fallback when GitHub API is rate-limited or unreachable: hit CDN latest.json directly.
         const desktopUpdate = await transport.checkForDesktopUpdate();
-        if (desktopUpdate) return desktopUpdate;
-      } catch {
-        // Fall back to GitHub Releases API check when updater manifest is unavailable
+        if (desktopUpdate) {
+          let preferredChannel = desktopUpdate.channel;
+          try {
+            const cfg = await invoke<AppSettings>("get_settings");
+            preferredChannel = cfg.update_channel;
+          } catch {
+            preferredChannel = desktopUpdate.current_version.includes("-") ? "beta" : "stable";
+          }
+          // Do not surface a beta prerelease to users on the stable channel during CDN fallback.
+          if (preferredChannel === "stable" && desktopUpdate.is_prerelease) {
+            return {
+              ...desktopUpdate,
+              update_available: false,
+              can_auto_install: false,
+              channel: "stable",
+            };
+          }
+          // Do not surface a stable downgrade/older mismatch if channel is beta without checking prerelease semantics.
+          return {
+            ...desktopUpdate,
+            channel: preferredChannel,
+          };
+        }
+        if (apiErr) throw apiErr;
+      } else if (info.update_available && info.manifest_url) {
+        try {
+          const desktopUpdate = await transport.checkForDesktopUpdate(info.manifest_url);
+          if (
+            desktopUpdate &&
+            normalizeVersionStr(desktopUpdate.latest_version) ===
+              normalizeVersionStr(info.latest_version)
+          ) {
+            return {
+              ...info,
+              release_notes: info.release_notes || desktopUpdate.release_notes,
+              manifest_url: info.manifest_url,
+              sha256: info.sha256 ?? desktopUpdate.sha256,
+              can_auto_install: true,
+            };
+          }
+        } catch {
+          // Keep info with can_auto_install false so manual download remains available.
+        }
       }
     }
-    const info = await invoke<UpdateInfo>("check_for_update");
+
+    if (!info) {
+      throw apiErr instanceof Error ? apiErr : new Error("Failed to check for updates");
+    }
+
+    if (
+      transport.kind === "web" &&
+      info.platform === "web" &&
+      info.update_available &&
+      (transport.applyWebUpdate || transport.installAppUpdate)
+    ) {
+      return { ...info, can_auto_install: true };
+    }
+
     if (
       transport.kind === "capacitor" &&
       transport.installAppUpdate &&
       info.platform === "android" &&
-      info.asset_name?.toLowerCase().endsWith(".apk") &&
+      Boolean(info.asset_name?.toLowerCase().endsWith(".apk")) &&
+      isSafeExternalUrl(info.download_url) &&
       info.download_url.startsWith("https://")
     ) {
-      return { ...info, can_auto_install: true };
+      return { ...info, sha256: info.sha256 ?? null, can_auto_install: true };
     }
     return info;
   },
@@ -160,6 +237,12 @@ export const tunifyApi = {
     info?: UpdateInfo | null,
   ): Promise<void> => {
     const transport = getTunifyTransport();
+    if (info && transport.kind === "web" && info.platform === "web" && transport.applyWebUpdate) {
+      onProgress?.({ phase: "installing", downloadedBytes: 0, message: "Applying web update..." });
+      await transport.applyWebUpdate();
+      onProgress?.({ phase: "restarting", downloadedBytes: 0, message: "Reloading Tunify Web..." });
+      return;
+    }
     if (info && transport.installAppUpdate) {
       await transport.installAppUpdate(info, onProgress);
       return;
@@ -167,7 +250,7 @@ export const tunifyApi = {
     if (!transport.installDesktopUpdate) {
       throw new Error("In-app auto-update is not supported on this platform.");
     }
-    await transport.installDesktopUpdate(onProgress);
+    await transport.installDesktopUpdate(onProgress, info);
   },
 
   onPlaybackState: (cb: (state: PlaybackState) => void): Promise<() => void> =>
@@ -176,4 +259,7 @@ export const tunifyApi = {
     listen<SabrRequiredPayload>("tunify://sabr-required", cb),
   onAudioLevel: (cb: (level: AudioLevel) => void): Promise<() => void> =>
     listen<AudioLevel>("tunify://audio-level", cb),
+  onSpotifyImportProgress: (
+    cb: (progress: SpotifyImportProgress) => void,
+  ): Promise<() => void> => listen<SpotifyImportProgress>("tunify://spotify-import-progress", cb),
 };

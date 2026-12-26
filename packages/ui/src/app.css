@@ -204,7 +204,14 @@ select {
 }
 
 input,
-textarea {
+textarea,
+.banner-msg,
+.info-box-copy,
+.lyrics-panel,
+.ai-notes-body,
+.plain,
+.spec-row dd,
+.release-notes {
   user-select: text;
 }
 
@@ -230,12 +237,6 @@ button {
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-}
-
-@media (hover: none) {
-  :focus-visible {
-    outline: none;
-  }
 }
 
 ::-webkit-scrollbar {
@@ -446,6 +447,7 @@ textarea:focus,
 select:focus {
   outline: none;
   border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 .skeleton-shimmer {

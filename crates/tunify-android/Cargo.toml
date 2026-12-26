@@ -18,3 +18,5 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 jni.workspace = true
+url.workspace = true
+rand.workspace = true

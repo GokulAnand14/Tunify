@@ -33,6 +33,7 @@
     Playlist,
     PlaylistDetail,
     SearchSuggestions,
+    SpotifyImportProgress,
     SpotifyImportResult,
     Track,
     TransparencySnapshot,
@@ -101,6 +102,10 @@
   let miniDragX = $state(0);
   let lastSeenTrackId = $state<string | undefined>(undefined);
   let miniTouchStart = { x: 0, y: 0, active: false };
+  let consoleEl = $state<HTMLElement | null>(null);
+  let prefsLoaded = $state(false);
+  let updateInstalling = $state(false);
+  let likeSeq = 0;
 
   let playback = $state<PlaybackState>({
     status: "stopped",
@@ -121,6 +126,7 @@
     sponsorblock_enabled: true,
     preferred_audio_quality: "high",
     cache_max_mb: 1024,
+    update_channel: "beta",
   });
 
   let searchQuery = $state("");
@@ -144,6 +150,7 @@
 
   let libraryBusy = $state(false);
   let spotifyImportReport = $state<SpotifyImportResult | null>(null);
+  let spotifyImportProgress = $state<SpotifyImportProgress | null>(null);
   let globalError = $state("");
 
   let lyrics = $state<LyricsResult | undefined>(undefined);
@@ -151,6 +158,7 @@
   let lastLyricsTrackId = "";
 
   let snapshot = $state<TransparencySnapshot | undefined>(undefined);
+  let inspectorError = $state("");
   let audioLevel = $state<AudioLevel>({ level: 0, bass: 0, peak: 0 });
   let mobileAudio = $state<MobileAudioController | null>(null);
   let updateInfo = $state<UpdateInfo | null>(null);
@@ -259,26 +267,32 @@
   });
 
   $effect(() => {
-    document.documentElement.setAttribute("data-deck-theme", deckTheme);
+    const theme = deckTheme;
+    document.documentElement.setAttribute("data-deck-theme", theme);
+    if (!prefsLoaded) return;
     try {
-      localStorage.setItem(THEME_STORAGE_KEY, deckTheme);
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {
       // ignore storage failure
     }
-    void getTunifyTransport().onThemeChange?.(deckTheme);
+    void getTunifyTransport().onThemeChange?.(theme);
   });
 
   $effect(() => {
+    const tab = activeTab;
+    if (!prefsLoaded) return;
     try {
-      localStorage.setItem(TAB_STORAGE_KEY, activeTab);
+      localStorage.setItem(TAB_STORAGE_KEY, tab);
     } catch {
       // ignore
     }
   });
 
   $effect(() => {
+    const filter = crateFilter;
+    if (!prefsLoaded) return;
     try {
-      localStorage.setItem(CRATE_FILTER_KEY, crateFilter);
+      localStorage.setItem(CRATE_FILTER_KEY, filter);
     } catch {
       // ignore
     }
@@ -366,18 +380,22 @@
       }
     } catch {
       // ignore
+    } finally {
+      prefsLoaded = true;
     }
 
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     let unlistenSabr: (() => void) | undefined;
     let unlistenAudioLevel: (() => void) | undefined;
+    let unlistenSpotifyProgress: (() => void) | undefined;
     const transport = getTunifyTransport();
 
     if (isMobileRuntime() && transport.setupMobileAudio) {
       mobileAudio = transport.setupMobileAudio({
         onPlaybackSync: (next) => (playback = next),
         onAudioLevel: (lvl) => {
-          if (activeTab === "deck") audioLevel = lvl;
+          if (activeTab === "deck" && !document.hidden) audioLevel = lvl;
         },
         onEndedNext: () => void handleNextTrack(),
         onPrevious: () => void handlePreviousTrack(),
@@ -400,6 +418,7 @@
         return true;
       }
       if (updateDialogOpen) {
+        if (updateInstalling) return true;
         updateDialogOpen = false;
         return true;
       }
@@ -434,6 +453,11 @@
         .catch(() => {});
     };
 
+    const onWebUpdate = () => runUpdateCheck();
+    if (isWebRuntime) {
+      window.addEventListener("tunify:web-update", onWebUpdate);
+    }
+
     (async () => {
       try {
         const [pb, cfg, liked, pls, hist, proxyBaseUrl] = await Promise.all([
@@ -444,6 +468,7 @@
           tunifyApi.listHistory(30),
           tunifyApi.getProxyBaseUrl(),
         ]);
+        if (disposed) return;
         playback = pb;
         settings = cfg;
         if (activeTab === "ai" && !cfg.ai_enabled) {
@@ -456,35 +481,75 @@
         historyTracks = hist;
         cachedProxyUrl = proxyBaseUrl;
         if (pb.queue.length > 0) deckSource = "queue";
+        if (pb.current_track && pb.current_track.id !== lastLyricsTrackId) {
+          lastLyricsTrackId = pb.current_track.id;
+          void loadLyrics(pb.current_track);
+        }
         void warmSabrSession(proxyBaseUrl).catch(() => {});
       } catch (e) {
-        globalError = String(e);
+        if (!disposed) globalError = String(e);
       }
 
+      if (disposed) return;
       runUpdateCheck();
       updateTimer = setInterval(runUpdateCheck, 4 * 60 * 60 * 1000);
 
-      unlisten = await tunifyApi.onPlaybackState((nextState) => {
+      const uPlayback = await tunifyApi.onPlaybackState((nextState) => {
+        const prevTrackId = playback.current_track?.id;
         playback = nextState;
         if (nextState.status === "error" && nextState.error) {
           globalError = nextState.error;
+        } else if (
+          nextState.current_track &&
+          nextState.current_track.id !== prevTrackId &&
+          (nextState.status === "playing" || nextState.status === "loading")
+        ) {
+          globalError = "";
         }
         mobileAudio?.syncMetadata(nextState);
         if (nextState.current_track && nextState.current_track.id !== lastLyricsTrackId) {
           lastLyricsTrackId = nextState.current_track.id;
-          loadLyrics(nextState.current_track);
+          void loadLyrics(nextState.current_track);
         }
       });
+      if (disposed) {
+        uPlayback();
+        return;
+      }
+      unlisten = uPlayback;
 
-      unlistenSabr = await tunifyApi.onSabrRequired((payload) => {
+      const uSabr = await tunifyApi.onSabrRequired((payload) => {
         void runSabrPlayback(payload.track, payload.proxy_base_url, payload.quality);
       });
+      if (disposed) {
+        uSabr();
+        return;
+      }
+      unlistenSabr = uSabr;
 
-      unlistenAudioLevel = await tunifyApi.onAudioLevel((lvl) => {
-        if (activeTab === "deck") {
+      const uLevel = await tunifyApi.onAudioLevel((lvl) => {
+        if (activeTab === "deck" && !document.hidden) {
           audioLevel = lvl;
         }
       });
+      if (disposed) {
+        uLevel();
+        return;
+      }
+      unlistenAudioLevel = uLevel;
+
+      const uSpotifyProgress = await tunifyApi.onSpotifyImportProgress((progress) => {
+        if (progress.phase === "done") {
+          spotifyImportProgress = null;
+        } else {
+          spotifyImportProgress = progress;
+        }
+      });
+      if (disposed) {
+        uSpotifyProgress();
+        return;
+      }
+      unlistenSpotifyProgress = uSpotifyProgress;
     })();
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -528,17 +593,51 @@
         } else {
           deckLyricsOpen = !deckLyricsOpen;
         }
+      } else if (!inField && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        const nextVol = playback.volume > 0.01 ? 0 : 0.85;
+        void tunifyApi.setVolume(nextVol).then((s) => (playback = s));
+      } else if (!inField && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void handleToggleShuffle();
+      } else if (!inField && e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        void handleCycleRepeat();
+      } else if (!inField && e.key === "ArrowUp") {
+        e.preventDefault();
+        const nextVol = Math.min(1, Math.round((playback.volume + 0.05) * 100) / 100);
+        void tunifyApi.setVolume(nextVol).then((s) => (playback = s));
+      } else if (!inField && e.key === "ArrowDown") {
+        e.preventDefault();
+        const nextVol = Math.max(0, Math.round((playback.volume - 0.05) * 100) / 100);
+        void tunifyApi.setVolume(nextVol).then((s) => (playback = s));
       }
     };
 
+    const onContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable) return;
+      e.preventDefault();
+      if (isTouchLayout()) return;
+      contextMenu = { kind: "surface", x: e.clientX, y: e.clientY };
+    };
+
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("contextmenu", onContextMenu);
 
     return () => {
+      disposed = true;
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("contextmenu", onContextMenu);
+      if (isWebRuntime) {
+        window.removeEventListener("tunify:web-update", onWebUpdate);
+      }
       unregisterBack?.();
       unlisten?.();
       unlistenSabr?.();
       unlistenAudioLevel?.();
+      unlistenSpotifyProgress?.();
       mobileAudio?.destroy();
       mobileAudio = null;
       if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
@@ -574,7 +673,7 @@
     if (!nextTrack || nextTrack.id === state.current_track?.id) return;
     prefetchTimer = setTimeout(() => {
       void prefetchSabrTrack(cachedProxyUrl, nextTrack.id, settings.preferred_audio_quality);
-    }, 900);
+    }, 150);
   }
 
   async function runSabrPlayback(track: Track, proxyBaseUrl: string, quality: AudioQuality) {
@@ -591,7 +690,12 @@
       );
       scheduleNextPrefetch(playback);
       if (!playback.incognito) {
-        historyTracks = await tunifyApi.listHistory(30);
+        void tunifyApi
+          .listHistory(30)
+          .then((rows) => {
+            historyTracks = rows;
+          })
+          .catch(() => {});
       }
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
@@ -710,7 +814,7 @@
         } catch {
           // ignore transient errors
         }
-      }, 90);
+      }, 55);
     }
 
     const cachedSearch = clientSearchCache.get(cacheKey);
@@ -720,9 +824,11 @@
     } else {
       searchDebounceTimer = setTimeout(() => {
         void runSearch();
-      }, 180);
+      }, 100);
     }
   }
+
+  let playActionSeq = 0;
 
   async function playFromList(tracks: Track[], index: number) {
     const target = tracks[index];
@@ -732,15 +838,34 @@
       0,
       uniqueTracks.findIndex((t) => t.id === target.id),
     );
+    const seq = ++playActionSeq;
     globalError = "";
+    playback = {
+      ...playback,
+      status: "loading",
+      current_track: target,
+      position_secs: 0,
+      duration_secs: target.duration_secs,
+      queue: uniqueTracks,
+      queue_index: uniqueIndex,
+      stream_info: undefined,
+      error: undefined,
+    };
+    mobileAudio?.syncMetadata(playback);
     try {
       const dispatch = await tunifyApi.playTrack(target, uniqueTracks, uniqueIndex);
+      if (seq !== playActionSeq) return;
       applyDispatch(dispatch, target);
       if (!dispatch.needs_sabr && !dispatch.state.incognito) {
-        historyTracks = await tunifyApi.listHistory(30);
+        void tunifyApi
+          .listHistory(30)
+          .then((rows) => {
+            historyTracks = rows;
+          })
+          .catch(() => {});
       }
     } catch (e) {
-      globalError = String(e);
+      if (seq === playActionSeq) globalError = String(e);
     }
   }
 
@@ -775,23 +900,66 @@
 
   async function handlePreviousTrack() {
     getTunifyTransport().triggerHaptic?.("light");
+    const seq = ++playActionSeq;
     globalError = "";
+    if (
+      playback.queue_index !== undefined &&
+      playback.queue_index > 0 &&
+      playback.position_secs < 4
+    ) {
+      const prevIdx = playback.queue_index - 1;
+      const prevTrack = playback.queue[prevIdx];
+      if (prevTrack) {
+        playback = {
+          ...playback,
+          status: "loading",
+          current_track: prevTrack,
+          position_secs: 0,
+          duration_secs: prevTrack.duration_secs,
+          queue_index: prevIdx,
+          stream_info: undefined,
+          error: undefined,
+        };
+        mobileAudio?.syncMetadata(playback);
+      }
+    }
     try {
       const dispatch = await tunifyApi.previousTrack();
-      applyDispatch(dispatch);
+      if (seq === playActionSeq) applyDispatch(dispatch);
     } catch (e) {
-      globalError = String(e);
+      if (seq === playActionSeq) globalError = String(e);
     }
   }
 
   async function handleNextTrack() {
     getTunifyTransport().triggerHaptic?.("light");
+    const seq = ++playActionSeq;
     globalError = "";
+    if (
+      playback.queue_index !== undefined &&
+      playback.queue_index + 1 < playback.queue.length
+    ) {
+      const nextIdx = playback.queue_index + 1;
+      const nextTrack = playback.queue[nextIdx];
+      if (nextTrack) {
+        playback = {
+          ...playback,
+          status: "loading",
+          current_track: nextTrack,
+          position_secs: 0,
+          duration_secs: nextTrack.duration_secs,
+          queue_index: nextIdx,
+          stream_info: undefined,
+          error: undefined,
+        };
+        mobileAudio?.syncMetadata(playback);
+      }
+    }
     try {
       const dispatch = await tunifyApi.nextTrack();
-      applyDispatch(dispatch);
+      if (seq === playActionSeq) applyDispatch(dispatch);
     } catch (e) {
-      globalError = String(e);
+      if (seq === playActionSeq) globalError = String(e);
     }
   }
 
@@ -814,6 +982,7 @@
 
   async function handleToggleLike(track: Track) {
     getTunifyTransport().triggerHaptic?.("selection");
+    const seq = ++likeSeq;
     // Optimistic UI toggle for instant feedback
     const wasLiked = likedIds.has(track.id);
     if (wasLiked) {
@@ -823,13 +992,17 @@
     }
     try {
       await tunifyApi.toggleLike(track);
-      likedTracks = await tunifyApi.listLikedTracks();
+      const fresh = await tunifyApi.listLikedTracks();
+      if (seq !== likeSeq) return;
+      likedTracks = fresh;
       showToast(wasLiked ? "Removed from Liked" : "Added to Liked", {
         actionLabel: "Undo",
         onAction: () => void handleToggleLike(track),
       });
     } catch (e) {
-      likedTracks = await tunifyApi.listLikedTracks().catch(() => likedTracks);
+      if (seq !== likeSeq) return;
+      const fresh = await tunifyApi.listLikedTracks().catch(() => null);
+      if (seq === likeSeq && fresh) likedTracks = fresh;
       globalError = String(e);
     }
   }
@@ -840,27 +1013,42 @@
       await playFromList(deckTracks, 0);
       return;
     }
+    const prevStatus = playback.status;
+    if (playback.status === "playing") {
+      playback = { ...playback, status: "paused" };
+    } else if (playback.status === "paused") {
+      playback = { ...playback, status: "playing" };
+    }
     try {
       playback = await tunifyApi.togglePlayPause();
     } catch (e) {
+      playback = { ...playback, status: prevStatus };
       globalError = String(e);
     }
   }
 
   async function handleToggleShuffle() {
     getTunifyTransport().triggerHaptic?.("selection");
+    const prev = playback.shuffle;
+    playback = { ...playback, shuffle: !prev };
     try {
       playback = await tunifyApi.toggleShuffle();
     } catch (e) {
+      playback = { ...playback, shuffle: prev };
       globalError = String(e);
     }
   }
 
   async function handleCycleRepeat() {
     getTunifyTransport().triggerHaptic?.("selection");
+    const prev = playback.repeat;
+    const order: PlaybackState["repeat"][] = ["off", "all", "one"];
+    const next = order[(order.indexOf(prev) + 1) % order.length];
+    playback = { ...playback, repeat: next };
     try {
       playback = await tunifyApi.cycleRepeat();
     } catch (e) {
+      playback = { ...playback, repeat: prev };
       globalError = String(e);
     }
   }
@@ -996,9 +1184,20 @@
     const dx = t.clientX - miniTouchStart.x;
     const dy = t.clientY - miniTouchStart.y;
     if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 8) {
+      if (e.cancelable) e.preventDefault();
       miniDragX = Math.max(-140, Math.min(140, dx));
     }
   }
+
+  $effect(() => {
+    const el = consoleEl;
+    if (!el) return;
+    const onTouchMove = (e: TouchEvent) => handleMiniTouchMove(e);
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    return () => {
+      el.removeEventListener("touchmove", onTouchMove);
+    };
+  });
 
   function handleMiniTouchEnd(e: TouchEvent) {
     if (!miniTouchStart.active) return;
@@ -1033,6 +1232,9 @@
     const trimmed = raw.trim().toLowerCase();
     return (
       trimmed.startsWith("spotify:playlist:") ||
+      trimmed.startsWith("spotify:album:") ||
+      trimmed.startsWith("spotify:track:") ||
+      trimmed.startsWith("spotify:artist:") ||
       trimmed.includes("open.spotify.com/") ||
       trimmed.includes("play.spotify.com/") ||
       trimmed.includes("spotify.link/") ||
@@ -1044,6 +1246,7 @@
     const trimmed = urlOrId.trim();
     if (!trimmed) return false;
     libraryBusy = true;
+    spotifyImportProgress = null;
     globalError = "";
     try {
       if (isSpotifyPlaylistInput(trimmed)) {
@@ -1052,8 +1255,12 @@
         selectedPlaylist = result.detail;
         crateFilter = "playlists";
         spotifyImportReport = result;
+        const lowNote =
+          result.low_confidence_count && result.low_confidence_count > 0
+            ? ` · ${result.low_confidence_count} low-confidence`
+            : "";
         showToast(
-          `Imported ${result.matched_count}/${result.source_total} Spotify tracks`,
+          `Imported ${result.matched_count}/${result.source_total} Spotify tracks${lowNote}`,
         );
       } else {
         const detail = await tunifyApi.importYoutubePlaylist(trimmed);
@@ -1068,6 +1275,127 @@
       return false;
     } finally {
       libraryBusy = false;
+      spotifyImportProgress = null;
+    }
+  }
+
+  async function handleImportSpotifyCsv(csvContent: string, playlistName?: string): Promise<boolean> {
+    if (!csvContent.trim()) return false;
+    libraryBusy = true;
+    spotifyImportProgress = null;
+    globalError = "";
+    try {
+      const result = await tunifyApi.importSpotifyCsv(csvContent, playlistName);
+      playlists = await tunifyApi.listPlaylists();
+      selectedPlaylist = result.detail;
+      crateFilter = "playlists";
+      spotifyImportReport = result;
+      showToast(`Imported ${result.matched_count}/${result.source_total} tracks from CSV`);
+      return true;
+    } catch (e) {
+      globalError = String(e);
+      return false;
+    } finally {
+      libraryBusy = false;
+      spotifyImportProgress = null;
+    }
+  }
+
+  async function handleSyncSpotifyPlaylist(playlistId: string): Promise<void> {
+    if (!playlistId) return;
+    libraryBusy = true;
+    spotifyImportProgress = null;
+    globalError = "";
+    try {
+      const result = await tunifyApi.syncSpotifyPlaylist(playlistId);
+      playlists = await tunifyApi.listPlaylists();
+      selectedPlaylist = result.detail;
+      spotifyImportReport = result;
+      showToast(`Synced ${result.matched_count}/${result.source_total} Spotify tracks`);
+    } catch (e) {
+      globalError = String(e);
+    } finally {
+      libraryBusy = false;
+      spotifyImportProgress = null;
+    }
+  }
+
+  async function handleReplacePlaylistTrack(
+    playlistId: string,
+    position: number,
+    track: Track,
+  ): Promise<boolean> {
+    globalError = "";
+    try {
+      const updated = await tunifyApi.replacePlaylistTrack(playlistId, position, track);
+      if (selectedPlaylist?.playlist.id === playlistId) {
+        selectedPlaylist = updated;
+      }
+      if (spotifyImportReport && spotifyImportReport.detail.playlist.id === playlistId) {
+        const nextMatches = (spotifyImportReport.matches ?? []).map((m) => {
+          if (m.position !== position) return m;
+          const prevTrack = m.matched_track;
+          const nextAlts = [
+            prevTrack,
+            ...(m.alternatives ?? []).filter((a) => a.id !== track.id && a.id !== prevTrack.id),
+          ].slice(0, 4);
+          return {
+            ...m,
+            matched_track: track,
+            confidence: "high" as const,
+            alternatives: nextAlts,
+          };
+        });
+        const lowConfidenceCount = nextMatches.filter((m) => m.confidence === "low").length;
+        spotifyImportReport = {
+          ...spotifyImportReport,
+          detail: updated,
+          matches: nextMatches,
+          low_confidence_count: lowConfidenceCount,
+        };
+      }
+      playlists = await tunifyApi.listPlaylists();
+      showToast(`Swapped track to "${track.title}"`);
+      return true;
+    } catch (e) {
+      globalError = String(e);
+      return false;
+    }
+  }
+
+  async function handleAddSkippedSpotifyTrack(
+    playlistId: string,
+    track: Track,
+    sourceTitle: string,
+  ): Promise<boolean> {
+    globalError = "";
+    try {
+      await tunifyApi.addTrackToPlaylist(playlistId, track);
+      const updated = await tunifyApi.getPlaylistDetail(playlistId);
+      if (selectedPlaylist?.playlist.id === playlistId) {
+        selectedPlaylist = updated;
+      }
+      playlists = await tunifyApi.listPlaylists();
+      if (spotifyImportReport && spotifyImportReport.detail.playlist.id === playlistId) {
+        const remainingItems = (spotifyImportReport.skipped_items ?? []).filter(
+          (item) => item.title !== sourceTitle,
+        );
+        const remainingLabels = spotifyImportReport.skipped_tracks.filter(
+          (lbl) => !lbl.startsWith(sourceTitle),
+        );
+        spotifyImportReport = {
+          ...spotifyImportReport,
+          detail: updated,
+          matched_count: updated.tracks.length,
+          skipped_items: remainingItems,
+          skipped_tracks: remainingLabels,
+        };
+      }
+      showToast(`Added "${track.title}" to playlist`);
+      return true;
+    } catch (e) {
+      globalError = String(e);
+      return false;
     }
   }
 
@@ -1083,10 +1411,13 @@
   }
 
   async function refreshInspector() {
+    inspectorError = "";
     try {
       snapshot = await tunifyApi.getTransparencySnapshot();
     } catch (e) {
-      globalError = String(e);
+      const msg = e instanceof Error ? e.message : String(e);
+      inspectorError = msg;
+      globalError = msg;
     }
   }
 
@@ -1118,13 +1449,7 @@
 
 <div
   class="studio-shell"
-  role="application"
   style={bannerOffsetPx > 0 ? `--banner-offset: ${bannerOffsetPx}px;` : undefined}
-  oncontextmenu={(e) => {
-    e.preventDefault();
-    if (isTouchLayout()) return;
-    contextMenu = { kind: "surface", x: e.clientX, y: e.clientY };
-  }}
 >
   <header class="studio-bar" data-tauri-drag-region>
     <button
@@ -1274,56 +1599,64 @@
     </div>
   {/if}
 
+  {#snippet deckStage()}
+    <TurntableStage
+      {playback}
+      {audioLevel}
+      source={deckSource}
+      sourceTracks={deckTracks}
+      {likedIds}
+      {playlists}
+      selectedPlaylistId={selectedPlaylist?.playlist.id}
+      {lyrics}
+      lyricsOpen={deckLyricsOpen}
+      {lyricsLoading}
+      aiEnabled={settings.ai_enabled}
+      {libraryBusy}
+      {sleepLabel}
+      sleepActive={sleepTimer.kind !== "off"}
+      onSelectSource={(s) => {
+        getTunifyTransport().triggerHaptic?.("selection");
+        deckSource = s;
+      }}
+      onSelectPlaylist={async (pid) => {
+        try {
+          selectedPlaylist = await tunifyApi.getPlaylistDetail(pid);
+        } catch (e) {
+          globalError = String(e);
+        }
+      }}
+      onOpenLibrary={() => {
+        crateFilter = "playlists";
+        activeTab = "library";
+      }}
+      onPlayFromList={playFromList}
+      onTogglePlayPause={handleTogglePlayPause}
+      onPrevious={handlePreviousTrack}
+      onNext={handleNextTrack}
+      onToggleShuffle={handleToggleShuffle}
+      onCycleRepeat={handleCycleRepeat}
+      onSeek={(secs: number) => tunifyApi.seekTo(secs).then((s) => (playback = s))}
+      onEnqueue={handleEnqueueTrack}
+      onRemoveQueueItem={handleRemoveFromQueue}
+      onMoveQueueItem={handleMoveQueueItem}
+      onClearQueue={handleClearQueue}
+      onSaveQueueAsPlaylist={handleSaveQueueAsPlaylist}
+      onToggleLike={handleToggleLike}
+      onStartRadio={handleStartRadio}
+      onAddToPlaylist={handleAddToPlaylist}
+      onToggleLyrics={() => {
+        getTunifyTransport().triggerHaptic?.("selection");
+        deckLyricsOpen = !deckLyricsOpen;
+      }}
+      onSelectSleepTimer={setSleepTimer}
+      onContextTrack={openTrackContext}
+    />
+  {/snippet}
+
   <main class="stage-viewport">
     {#if activeTab === "deck"}
-      <TurntableStage
-        {playback}
-        {audioLevel}
-        source={deckSource}
-        sourceTracks={deckTracks}
-        {likedIds}
-        {playlists}
-        selectedPlaylistId={selectedPlaylist?.playlist.id}
-        {lyrics}
-        lyricsOpen={deckLyricsOpen}
-        {lyricsLoading}
-        aiEnabled={settings.ai_enabled}
-        {libraryBusy}
-        {sleepLabel}
-        sleepActive={sleepTimer.kind !== "off"}
-        onSelectSource={(s) => {
-          getTunifyTransport().triggerHaptic?.("selection");
-          deckSource = s;
-        }}
-        onSelectPlaylist={async (pid) => {
-          selectedPlaylist = await tunifyApi.getPlaylistDetail(pid);
-        }}
-        onOpenLibrary={() => {
-          crateFilter = "playlists";
-          activeTab = "library";
-        }}
-        onPlayFromList={playFromList}
-        onTogglePlayPause={handleTogglePlayPause}
-        onPrevious={handlePreviousTrack}
-        onNext={handleNextTrack}
-        onToggleShuffle={handleToggleShuffle}
-        onCycleRepeat={handleCycleRepeat}
-        onSeek={(secs: number) => tunifyApi.seekTo(secs).then((s) => (playback = s))}
-        onEnqueue={handleEnqueueTrack}
-        onRemoveQueueItem={handleRemoveFromQueue}
-        onMoveQueueItem={handleMoveQueueItem}
-        onClearQueue={handleClearQueue}
-        onSaveQueueAsPlaylist={handleSaveQueueAsPlaylist}
-        onToggleLike={handleToggleLike}
-        onStartRadio={handleStartRadio}
-        onAddToPlaylist={handleAddToPlaylist}
-        onToggleLyrics={() => {
-          getTunifyTransport().triggerHaptic?.("selection");
-          deckLyricsOpen = !deckLyricsOpen;
-        }}
-        onSelectSleepTimer={setSleepTimer}
-        onContextTrack={openTrackContext}
-      />
+      {@render deckStage()}
     {:else if activeTab === "library"}
       <CrateShelf
         filter={crateFilter}
@@ -1334,18 +1667,32 @@
         {selectedPlaylist}
         {libraryBusy}
         {spotifyImportReport}
+        {spotifyImportProgress}
         onChangeFilter={(f) => (crateFilter = f)}
         onSelectPlaylist={async (pid) => {
-          selectedPlaylist = await tunifyApi.getPlaylistDetail(pid);
+          try {
+            selectedPlaylist = await tunifyApi.getPlaylistDetail(pid);
+          } catch (e) {
+            globalError = String(e);
+          }
         }}
         onCreatePlaylist={handleCreatePlaylist}
         onImportPlaylist={handleImportPlaylist}
+        onImportSpotifyCsv={handleImportSpotifyCsv}
+        onSyncSpotifyPlaylist={handleSyncSpotifyPlaylist}
+        onReplacePlaylistTrack={handleReplacePlaylistTrack}
+        onAddSkippedSpotifyTrack={handleAddSkippedSpotifyTrack}
+        onSearchMatchCandidates={(q) => tunifyApi.searchMusic(q)}
         onDismissSpotifyReport={() => (spotifyImportReport = null)}
         onDeletePlaylist={async (pid) => {
-          await tunifyApi.deletePlaylist(pid);
-          if (selectedPlaylist?.playlist.id === pid) selectedPlaylist = null;
-          await refreshLibrary();
-          showToast("Playlist deleted");
+          try {
+            await tunifyApi.deletePlaylist(pid);
+            if (selectedPlaylist?.playlist.id === pid) selectedPlaylist = null;
+            await refreshLibrary();
+            showToast("Playlist deleted");
+          } catch (e) {
+            globalError = String(e);
+          }
         }}
         onRemovePlaylistTrack={handleRemovePlaylistTrack}
         onPlayFromList={playFromList}
@@ -1377,6 +1724,7 @@
         <div class="panel-container narrow">
           <InspectorPanel
             {snapshot}
+            error={inspectorError}
             cacheMaxMb={settings.cache_max_mb}
             onRefresh={refreshInspector}
             onClearCache={async () => {
@@ -1400,7 +1748,6 @@
             onThemeChange={(next) => (deckTheme = next)}
             onSaved={(next) => {
               settings = next;
-              if (!next.ai_enabled && activeTab === "ai") activeTab = "deck";
             }}
             onNotify={(msg) => showToast(msg)}
             onLibraryChanged={refreshLibrary}
@@ -1429,58 +1776,12 @@
         </div>
       </div>
     {:else}
-      <TurntableStage
-        {playback}
-        {audioLevel}
-        source={deckSource}
-        sourceTracks={deckTracks}
-        {likedIds}
-        {playlists}
-        selectedPlaylistId={selectedPlaylist?.playlist.id}
-        {lyrics}
-        lyricsOpen={deckLyricsOpen}
-        {lyricsLoading}
-        aiEnabled={settings.ai_enabled}
-        {libraryBusy}
-        {sleepLabel}
-        sleepActive={sleepTimer.kind !== "off"}
-        onSelectSource={(s) => {
-          getTunifyTransport().triggerHaptic?.("selection");
-          deckSource = s;
-        }}
-        onSelectPlaylist={async (pid) => {
-          selectedPlaylist = await tunifyApi.getPlaylistDetail(pid);
-        }}
-        onOpenLibrary={() => {
-          crateFilter = "playlists";
-          activeTab = "library";
-        }}
-        onPlayFromList={playFromList}
-        onTogglePlayPause={handleTogglePlayPause}
-        onPrevious={handlePreviousTrack}
-        onNext={handleNextTrack}
-        onToggleShuffle={handleToggleShuffle}
-        onCycleRepeat={handleCycleRepeat}
-        onSeek={(secs: number) => tunifyApi.seekTo(secs).then((s) => (playback = s))}
-        onEnqueue={handleEnqueueTrack}
-        onRemoveQueueItem={handleRemoveFromQueue}
-        onMoveQueueItem={handleMoveQueueItem}
-        onClearQueue={handleClearQueue}
-        onSaveQueueAsPlaylist={handleSaveQueueAsPlaylist}
-        onToggleLike={handleToggleLike}
-        onStartRadio={handleStartRadio}
-        onAddToPlaylist={handleAddToPlaylist}
-        onToggleLyrics={() => {
-          getTunifyTransport().triggerHaptic?.("selection");
-          deckLyricsOpen = !deckLyricsOpen;
-        }}
-        onSelectSleepTimer={setSleepTimer}
-        onContextTrack={openTrackContext}
-      />
+      {@render deckStage()}
     {/if}
   </main>
 
   <footer
+    bind:this={consoleEl}
     class="analog-console"
     class:deck-hidden-sm={activeTab === "deck"}
     class:mini-dismissed={miniDismissed && activeTab !== "deck"}
@@ -1488,7 +1789,6 @@
       ? `transform: translateX(${miniDragX}px); opacity: ${Math.max(0.35, 1 - Math.abs(miniDragX) / 160)};`
       : undefined}
     ontouchstart={handleMiniTouchStart}
-    ontouchmove={handleMiniTouchMove}
     ontouchend={handleMiniTouchEnd}
   >
     <div class="console-left">
@@ -1541,6 +1841,8 @@
           class="t-btn hide-sm"
           class:t-active={playback.shuffle}
           onclick={handleToggleShuffle}
+          aria-label={playback.shuffle ? "Disable shuffle" : "Enable shuffle"}
+          aria-pressed={playback.shuffle}
           data-tip="Shuffle"
         >
           <Shuffle size={14} />
@@ -1570,6 +1872,8 @@
           class="t-btn hide-sm"
           class:t-active={playback.repeat !== "off"}
           onclick={handleCycleRepeat}
+          aria-label={`Repeat mode: ${playback.repeat}`}
+          aria-pressed={playback.repeat !== "off"}
           data-tip={`Repeat: ${playback.repeat}`}
         >
           {#if playback.repeat === "one"}
@@ -1598,6 +1902,7 @@
         <input
           type="range"
           class="tunify-slider vol-slider"
+          aria-label="Volume"
           min="0"
           max="1"
           step="0.02"
@@ -1744,7 +2049,6 @@
     loading={searchLoading}
     activeTrackId={playback.current_track?.id}
     {likedIds}
-    {playlists}
     onClose={() => (searchOpen = false)}
     onQueryChange={handleSearchInput}
     onSubmit={runSearch}
@@ -1753,10 +2057,7 @@
       void runSearch();
     }}
     onPlayFromList={playFromList}
-    onEnqueue={handleEnqueueTrack}
     onToggleLike={handleToggleLike}
-    onStartRadio={handleStartRadio}
-    onAddToPlaylist={handleAddToPlaylist}
     onContextTrack={(t, list, idx, x, y) => openTrackContext(t, list, idx, x, y)}
   />
 
@@ -1792,6 +2093,7 @@
   <UpdateDialog
     open={updateDialogOpen}
     info={updateInfo}
+    onInstallingChange={(v) => (updateInstalling = v)}
     onClose={() => (updateDialogOpen = false)}
     onSkip={(version) => {
       try {
@@ -1809,6 +2111,7 @@
   .studio-shell {
     position: relative;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: 1fr var(--player-h);
     height: 100%;
     width: 100%;
@@ -2129,11 +2432,16 @@
 
   .panel-scroll {
     height: 100%;
+    width: 100%;
+    min-width: 0;
     overflow-y: auto;
+    overflow-x: hidden;
     padding: calc(68px + var(--banner-offset, 0px)) 28px 26px;
   }
 
   .panel-container {
+    width: 100%;
+    min-width: 0;
     max-width: 1060px;
     margin: 0 auto;
     display: flex;
@@ -2148,6 +2456,10 @@
   /* Bottom Analog Console */
   .analog-console {
     grid-row: 2;
+    min-width: 0;
+    width: 100%;
+    max-width: 100%;
+    overflow: hidden;
     background: var(--deck-bg);
     border-top: 1px solid var(--deck-border);
     display: flex;
@@ -2170,13 +2482,16 @@
     gap: 10px;
     width: 210px;
     min-width: 0;
+    overflow: hidden;
     text-align: left;
   }
 
   .np-text {
     display: flex;
     flex-direction: column;
+    flex: 1;
     min-width: 0;
+    overflow: hidden;
   }
 
   .np-title {
@@ -2200,6 +2515,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-shrink: 0;
   }
 
   .t-btn {
@@ -2481,31 +2797,38 @@
 
     .console-left {
       width: 100%;
+      min-width: 0;
+      max-width: 100%;
+      overflow: hidden;
       justify-content: space-between;
-      gap: 10px;
+      gap: 8px;
     }
 
     .np-mini {
-      flex: 1;
-      width: auto;
+      flex: 1 1 0%;
+      width: 0;
+      min-width: 0;
+      overflow: hidden;
     }
 
     .transport-cluster {
-      gap: 4px;
+      gap: 3px;
+      flex-shrink: 0;
     }
 
     .t-btn {
-      width: 34px;
-      height: 34px;
+      width: 32px;
+      height: 32px;
     }
 
     .play-trigger {
-      width: 38px;
-      height: 38px;
+      width: 36px;
+      height: 36px;
     }
 
     .console-center {
       width: 100%;
+      min-width: 0;
     }
 
     .console-right {
@@ -2514,11 +2837,14 @@
 
     .mobile-nav {
       grid-row: 3;
+      min-width: 0;
+      width: 100%;
+      max-width: 100%;
       display: flex;
       align-items: stretch;
       justify-content: space-around;
       gap: 4px;
-      padding: 6px 10px max(8px, env(safe-area-inset-bottom, 0px));
+      padding: 6px 8px max(8px, env(safe-area-inset-bottom, 0px));
       background: var(--deck-bg);
       border-top: 1px solid var(--deck-border);
       z-index: 26;
@@ -2526,7 +2852,9 @@
 
     .m-nav-btn {
       flex: 1;
+      min-width: 0;
       min-height: 46px;
+      padding: 4px 2px;
       border-radius: 10px;
       display: flex;
       flex-direction: column;

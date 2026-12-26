@@ -1,15 +1,17 @@
 use std::collections::HashSet;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use jni::JNIEnv;
 use jni::JavaVM;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jdouble, jstring};
+use rand::Rng;
 use serde::Serialize;
 use tokio::sync::broadcast;
 use tunify_audio::LocalProxyServer;
@@ -18,6 +20,44 @@ use tunify_backend::{
     TunifyEngine, TunifyRpcServer,
 };
 use tunify_core::{PlaybackState, PlaybackStatus, Playlist, RepeatMode, Track};
+use url::Url;
+
+const JNI_BLOCK_TIMEOUT: Duration = Duration::from_secs(15);
+const JNI_INIT_TIMEOUT: Duration = Duration::from_secs(20);
+const LIKED_CACHE_TTL: Duration = Duration::from_secs(3);
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn block_on_with_timeout<F, T>(
+    rt: &tokio::runtime::Runtime,
+    timeout: Duration,
+    fut: F,
+    label: &str,
+) -> Result<T, String>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    rt.block_on(async move {
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| format!("{label} timed out"))?
+    })
+}
+
+fn jni_panic_json_result(env: &mut JNIEnv<'_>, label: &str) -> jstring {
+    tracing::error!(entrypoint = label, "panic caught at JNI boundary");
+    let _ = env.exception_clear();
+    let payload = serde_json::json!({
+        "ok": false,
+        "error": format!("internal error in {label}"),
+    })
+    .to_string();
+    env.new_string(payload)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
 
 struct AndroidCallbackBridge {
     jvm: JavaVM,
@@ -33,27 +73,27 @@ impl AndroidCallbackBridge {
     }
 
     fn set_callback(&self, callback: GlobalRef) {
-        *self.callback.lock().expect("callback mutex poisoned") = Some(callback);
+        *lock_unpoisoned(&self.callback) = Some(callback);
     }
 
     fn call_json_method(&self, method: &str, sig: &str, json: &str) {
-        let guard = self.callback.lock().expect("callback mutex poisoned");
-        let Some(target) = guard.as_ref().cloned() else {
+        let Some(target) = lock_unpoisoned(&self.callback).as_ref().cloned() else {
             return;
         };
-        drop(guard);
 
         let Ok(mut env) = self.jvm.attach_current_thread() else {
             return;
         };
-        let Ok(jmsg) = env.new_string(json) else {
-            return;
-        };
-        let obj = JObject::from(jmsg);
-        if let Err(err) = env.call_method(target.as_obj(), method, sig, &[JValue::Object(&obj)]) {
-            tracing::warn!(method, error = %err, "JNI callback failed");
-            let _ = env.exception_clear();
-        }
+        let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+            let jmsg = env.new_string(json)?;
+            let obj = JObject::from(jmsg);
+            if let Err(err) = env.call_method(target.as_obj(), method, sig, &[JValue::Object(&obj)])
+            {
+                tracing::warn!(method, error = %err, "JNI callback failed");
+                let _ = env.exception_clear();
+            }
+            Ok(())
+        });
     }
 }
 
@@ -112,7 +152,7 @@ impl AndroidAudioBackend {
     }
 
     fn set_proxy(&self, proxy: LocalProxyServer) {
-        *self.proxy.lock().expect("android proxy mutex poisoned") = Some(proxy);
+        *self.proxy.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy);
     }
 
     fn send_directive(&self, directive: AudioDirectiveJson<'_>) {
@@ -126,11 +166,16 @@ impl AndroidAudioBackend {
 impl AudioBackend for AndroidAudioBackend {
     fn load_cached(
         &self,
-        _path: PathBuf,
+        path: PathBuf,
         proxy_url: String,
         volume: f32,
         _loudness_db: Option<f32>,
     ) -> Result<Option<f64>, String> {
+        if path.is_file() {
+            if let Ok(file_url) = Url::from_file_path(&path) {
+                return self.load_stream(file_url.to_string(), volume);
+            }
+        }
         self.load_stream(proxy_url, volume)
     }
 
@@ -146,7 +191,7 @@ impl AudioBackend for AndroidAudioBackend {
 
     fn load_stream(&self, proxy_url: String, volume: f32) -> Result<Option<f64>, String> {
         {
-            let mut st = self.pos.lock().expect("android pos mutex poisoned");
+            let mut st = self.pos.lock().unwrap_or_else(|e| e.into_inner());
             st.secs = 0.0;
             st.playing = true;
             st.last_tick = Some(std::time::Instant::now());
@@ -162,7 +207,7 @@ impl AudioBackend for AndroidAudioBackend {
 
     fn play(&self) {
         {
-            let mut st = self.pos.lock().expect("android pos mutex poisoned");
+            let mut st = self.pos.lock().unwrap_or_else(|e| e.into_inner());
             st.playing = true;
             st.last_tick = Some(std::time::Instant::now());
         }
@@ -176,7 +221,7 @@ impl AudioBackend for AndroidAudioBackend {
 
     fn pause(&self) {
         {
-            let mut st = self.pos.lock().expect("android pos mutex poisoned");
+            let mut st = self.pos.lock().unwrap_or_else(|e| e.into_inner());
             if st.playing {
                 if let Some(last) = st.last_tick.take() {
                     st.secs += last.elapsed().as_secs_f64();
@@ -194,7 +239,7 @@ impl AudioBackend for AndroidAudioBackend {
 
     fn stop(&self) {
         {
-            let mut st = self.pos.lock().expect("android pos mutex poisoned");
+            let mut st = self.pos.lock().unwrap_or_else(|e| e.into_inner());
             st.secs = 0.0;
             st.playing = false;
             st.last_tick = None;
@@ -210,7 +255,7 @@ impl AudioBackend for AndroidAudioBackend {
     fn seek(&self, position_secs: f64) {
         let clamped = position_secs.max(0.0);
         {
-            let mut st = self.pos.lock().expect("android pos mutex poisoned");
+            let mut st = self.pos.lock().unwrap_or_else(|e| e.into_inner());
             st.secs = clamped;
             if st.playing {
                 st.last_tick = Some(std::time::Instant::now());
@@ -234,7 +279,7 @@ impl AudioBackend for AndroidAudioBackend {
     }
 
     fn position_secs(&self) -> f64 {
-        let mut st = self.pos.lock().expect("android pos mutex poisoned");
+        let mut st = self.pos.lock().unwrap_or_else(|e| e.into_inner());
         if st.playing {
             if let Some(last) = st.last_tick.take() {
                 let now = std::time::Instant::now();
@@ -246,7 +291,7 @@ impl AudioBackend for AndroidAudioBackend {
     }
 
     fn sync_external_position(&self, secs: f64) {
-        let mut st = self.pos.lock().expect("android pos mutex poisoned");
+        let mut st = self.pos.lock().unwrap_or_else(|e| e.into_inner());
         st.secs = secs.max(0.0);
         if st.playing {
             st.last_tick = Some(std::time::Instant::now());
@@ -269,7 +314,7 @@ impl AudioBackend for AndroidAudioBackend {
             let proxy = self
                 .proxy
                 .lock()
-                .expect("android proxy mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .clone()
                 .ok_or_else(|| "Proxy server unavailable".to_string())?;
 
@@ -359,7 +404,7 @@ impl AndroidAudioBackend {
         let proxy = self
             .proxy
             .lock()
-            .expect("android proxy mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| "Proxy server unavailable".to_string())?;
 
@@ -385,6 +430,7 @@ struct AndroidSink {
     bridge: Arc<AndroidCallbackBridge>,
     events_tx: broadcast::Sender<String>,
     last_meta_key: Mutex<String>,
+    liked_cache: Mutex<Option<(String, bool, Instant)>>,
 }
 
 impl AndroidSink {
@@ -393,7 +439,35 @@ impl AndroidSink {
             bridge,
             events_tx,
             last_meta_key: Mutex::new(String::new()),
+            liked_cache: Mutex::new(None),
         }
+    }
+
+    fn set_cached_like(&self, track_id: &str, liked: bool) {
+        if !track_id.is_empty() {
+            *lock_unpoisoned(&self.liked_cache) =
+                Some((track_id.to_string(), liked, Instant::now()));
+        }
+    }
+
+    fn resolve_is_liked(&self, track_id: &str) -> bool {
+        if track_id.is_empty() {
+            return false;
+        }
+        {
+            let guard = lock_unpoisoned(&self.liked_cache);
+            if let Some((cached_id, liked, at)) = guard.as_ref() {
+                if cached_id == track_id && at.elapsed() < LIKED_CACHE_TTL {
+                    return *liked;
+                }
+            }
+        }
+        let liked = RUNTIME
+            .get()
+            .map(|rt| rt.engine.db.is_liked(track_id).unwrap_or(false))
+            .unwrap_or(false);
+        self.set_cached_like(track_id, liked);
+        liked
     }
 
     fn broadcast<T: Serialize>(&self, event: &str, payload: &T) {
@@ -469,14 +543,7 @@ impl BackendSink for AndroidSink {
             .as_ref()
             .map(|t| t.id.as_str())
             .unwrap_or("");
-        let is_liked = if track_id.is_empty() {
-            false
-        } else {
-            RUNTIME
-                .get()
-                .map(|rt| rt.engine.db.is_liked(track_id).unwrap_or(false))
-                .unwrap_or(false)
-        };
+        let is_liked = self.resolve_is_liked(track_id);
         let status_key = format!(
             "{track_id}:{:?}:{:.0}:{}:{:?}:{}:{:?}:{is_liked}",
             state.status,
@@ -487,7 +554,7 @@ impl BackendSink for AndroidSink {
             state.queue_index
         );
         let should_push_meta = {
-            let mut guard = self.last_meta_key.lock().expect("meta key mutex");
+            let mut guard = lock_unpoisoned(&self.last_meta_key);
             if *guard == status_key {
                 false
             } else {
@@ -507,6 +574,10 @@ impl BackendSink for AndroidSink {
 
     fn emit_audio_level(&self, payload: &AudioLevelPayload) {
         self.broadcast(tunify_backend::engine::AUDIO_LEVEL_EVENT, payload);
+    }
+
+    fn emit_spotify_progress(&self, payload: &tunify_core::SpotifyImportProgress) {
+        self.broadcast(tunify_backend::engine::SPOTIFY_PROGRESS_EVENT, payload);
     }
 }
 
@@ -534,31 +605,48 @@ fn spawn_reactive_meter(
     rpc: RpcServerHandle,
 ) {
     runtime.spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(50));
+        let mut interval = tokio::time::interval(Duration::from_millis(120));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut phase = 0.0f32;
         let mut was_active = false;
         loop {
-            interval.tick().await;
-            let playing =
-                engine.playback.lock().expect("pb mutex").status == PlaybackStatus::Playing;
-            if playing {
-                phase += 0.28;
-                let wave = 0.5 + 0.5 * phase.sin();
-                let sub = 0.5 + 0.5 * (phase * 1.85 + 0.8).sin();
-                rpc.emit_audio_level(&AudioLevelPayload {
-                    level: 0.24 + wave * 0.22,
-                    bass: 0.22 + sub * 0.34,
-                    peak: 0.28 + wave * 0.26,
-                });
-                was_active = true;
-            } else if was_active {
-                rpc.emit_audio_level(&AudioLevelPayload {
-                    level: 0.0,
-                    bass: 0.0,
-                    peak: 0.0,
-                });
-                was_active = false;
+            let playing = lock_unpoisoned(&engine.playback).status == PlaybackStatus::Playing;
+            if !playing {
+                if was_active {
+                    rpc.emit_audio_level(&AudioLevelPayload {
+                        level: 0.0,
+                        bass: 0.0,
+                        peak: 0.0,
+                        bands: Vec::new(),
+                    });
+                    was_active = false;
+                }
+                // Zero-CPU idle when paused, loading, or stopped.
+                engine.playback_wake.notified().await;
+                interval.reset();
+                continue;
             }
+            interval.tick().await;
+            if lock_unpoisoned(&engine.playback).status != PlaybackStatus::Playing {
+                continue;
+            }
+            phase += 0.28;
+            let wave = 0.5 + 0.5 * phase.sin();
+            let sub = 0.5 + 0.5 * (phase * 1.85 + 0.8).sin();
+            let bands: Vec<f32> = (0..16)
+                .map(|i| {
+                    let f = i as f32 * 0.42 + phase;
+                    (0.18 + 0.26 * (0.5 + 0.5 * f.sin()) + 0.14 * (0.5 + 0.5 * (f * 1.7).cos()))
+                        .clamp(0.0, 1.0)
+                })
+                .collect();
+            rpc.emit_audio_level(&AudioLevelPayload {
+                level: 0.24 + wave * 0.22,
+                bass: 0.22 + sub * 0.34,
+                peak: 0.28 + wave * 0.26,
+                bands,
+            });
+            was_active = true;
         }
     });
 }
@@ -671,19 +759,25 @@ fn init_or_get_runtime(
         .build()
         .map_err(|e| format!("failed to start Tokio runtime: {e}"))?;
 
-    let (engine, rpc) = tokio.block_on(async move {
-        let engine = TunifyEngine::initialize(
-            &PathBuf::from(data_dir),
-            &PathBuf::from(cache_dir),
-            app_version,
-            audio_backend,
-            sink_for_engine,
-        )
-        .await?;
-        audio_for_proxy.set_proxy(engine.proxy.clone());
-        let rpc = TunifyRpcServer::start_with_broadcaster(Arc::clone(&engine), events_tx).await?;
-        Ok::<_, String>((engine, rpc))
-    })?;
+    let (engine, rpc) = block_on_with_timeout(
+        &tokio,
+        JNI_INIT_TIMEOUT,
+        async move {
+            let engine = TunifyEngine::initialize(
+                &PathBuf::from(data_dir),
+                &PathBuf::from(cache_dir),
+                app_version,
+                audio_backend,
+                sink_for_engine,
+            )
+            .await?;
+            audio_for_proxy.set_proxy(engine.proxy.clone());
+            let rpc =
+                TunifyRpcServer::start_with_broadcaster(Arc::clone(&engine), events_tx).await?;
+            Ok::<_, String>((engine, rpc))
+        },
+        "engine initialization",
+    )?;
 
     spawn_reactive_meter(&tokio, Arc::clone(&engine), rpc.clone());
 
@@ -698,7 +792,9 @@ fn init_or_get_runtime(
     });
 
     if RUNTIME.set(Arc::clone(&rt)).is_err() {
-        return Ok(Arc::clone(RUNTIME.get().expect("runtime initialized")));
+        if let Some(existing) = RUNTIME.get() {
+            return Ok(Arc::clone(existing));
+        }
     }
     Ok(rt)
 }
@@ -712,28 +808,33 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeStartEngine<'local
     app_version: JString<'local>,
     callback: JObject<'local>,
 ) -> jstring {
-    let result = (|| -> Result<String, String> {
-        let data_dir = read_jstring(&mut env, data_dir)?;
-        let cache_dir = read_jstring(&mut env, cache_dir)?;
-        let app_version = read_jstring(&mut env, app_version)?;
-        let rt = init_or_get_runtime(&mut env, data_dir, cache_dir, app_version, callback)?;
-        let payload = serde_json::json!({
-            "rpcUrl": rt.rpc.base_url(),
-            "proxyUrl": rt.engine.get_proxy_base_url(),
-            "token": rt.rpc.token,
-        });
-        Ok(payload.to_string())
-    })();
+    match catch_unwind(AssertUnwindSafe(|| {
+        let result = (|| -> Result<String, String> {
+            let data_dir = read_jstring(&mut env, data_dir)?;
+            let cache_dir = read_jstring(&mut env, cache_dir)?;
+            let app_version = read_jstring(&mut env, app_version)?;
+            let rt = init_or_get_runtime(&mut env, data_dir, cache_dir, app_version, callback)?;
+            let payload = serde_json::json!({
+                "rpcUrl": rt.rpc.base_url(),
+                "proxyUrl": rt.engine.get_proxy_base_url(),
+                "token": rt.rpc.token,
+            });
+            Ok(payload.to_string())
+        })();
 
-    match result {
-        Ok(json) => env
-            .new_string(json)
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut()),
-        Err(err) => {
-            let _ = env.throw_new("java/lang/RuntimeException", err);
-            std::ptr::null_mut()
+        match result {
+            Ok(json) => env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut()),
+            Err(err) => {
+                let _ = env.throw_new("java/lang/RuntimeException", err);
+                std::ptr::null_mut()
+            }
         }
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => jni_panic_json_result(&mut env, "nativeStartEngine"),
     }
 }
 
@@ -743,16 +844,22 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeMediaAction<'local
     _class: JClass<'local>,
     action: JString<'local>,
 ) {
-    let Some(rt) = RUNTIME.get() else {
-        return;
-    };
-    let Ok(act) = read_jstring(&mut env, action) else {
-        return;
-    };
-    let engine = Arc::clone(&rt.engine);
-    rt.tokio.spawn(async move {
-        engine.handle_media_action(&act).await;
-    });
+    if catch_unwind(AssertUnwindSafe(|| {
+        let Some(rt) = RUNTIME.get() else {
+            return;
+        };
+        let Ok(act) = read_jstring(&mut env, action) else {
+            return;
+        };
+        let engine = Arc::clone(&rt.engine);
+        rt.tokio.spawn(async move {
+            engine.handle_media_action(&act).await;
+        });
+    }))
+    .is_err()
+    {
+        tracing::error!("panic caught in nativeMediaAction");
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -761,13 +868,19 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeSeekTo<'local>(
     _class: JClass<'local>,
     position_secs: jdouble,
 ) {
-    let Some(rt) = RUNTIME.get() else {
-        return;
-    };
-    let engine = Arc::clone(&rt.engine);
-    rt.tokio.spawn(async move {
-        let _ = engine.seek_to(position_secs).await;
-    });
+    if catch_unwind(AssertUnwindSafe(|| {
+        let Some(rt) = RUNTIME.get() else {
+            return;
+        };
+        let engine = Arc::clone(&rt.engine);
+        rt.tokio.spawn(async move {
+            let _ = engine.seek_to(position_secs).await;
+        });
+    }))
+    .is_err()
+    {
+        tracing::error!("panic caught in nativeSeekTo");
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -779,42 +892,53 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeSyncPlayback<'loca
     is_playing: jboolean,
     play_when_ready: jboolean,
 ) {
-    let Some(rt) = RUNTIME.get() else {
-        return;
-    };
-    let pos = if position_secs.is_finite() && position_secs >= 0.0 {
-        Some(position_secs)
-    } else {
-        None
-    };
-    let dur = if duration_secs.is_finite() && duration_secs > 0.0 {
-        Some(duration_secs)
-    } else {
-        None
-    };
-    let engine = Arc::clone(&rt.engine);
-    let playing = is_playing != 0;
-    let wants_play = play_when_ready != 0;
-    rt.tokio.spawn(async move {
-        let _ = engine.mobile_sync_audio(pos, dur, Some(false)).await;
-        let mut pb = engine.playback.lock().expect("pb mutex");
-        let target = if playing {
-            PlaybackStatus::Playing
-        } else if !wants_play && pb.status == PlaybackStatus::Playing {
-            PlaybackStatus::Paused
-        } else {
-            pb.status
+    if catch_unwind(AssertUnwindSafe(|| {
+        let Some(rt) = RUNTIME.get() else {
+            return;
         };
-        if pb.status != target
-            && (pb.status == PlaybackStatus::Playing
-                || pb.status == PlaybackStatus::Paused
-                || pb.status == PlaybackStatus::Loading)
-        {
-            pb.status = target;
-            drop(pb);
-            engine.emit_playback();
-        }
-    });
+        let pos = if position_secs.is_finite() && position_secs >= 0.0 {
+            Some(position_secs)
+        } else {
+            None
+        };
+        let dur = if duration_secs.is_finite() && duration_secs > 0.0 {
+            Some(duration_secs)
+        } else {
+            None
+        };
+        let engine = Arc::clone(&rt.engine);
+        let playing = is_playing != 0;
+        let wants_play = play_when_ready != 0;
+        rt.tokio.spawn(async move {
+            // Do not let stale ExoPlayer state from a previous track overwrite a newly Loading track.
+            if lock_unpoisoned(&engine.playback).status == PlaybackStatus::Loading {
+                return;
+            }
+            let _ = engine.mobile_sync_audio(pos, dur, Some(false)).await;
+            let mut pb = lock_unpoisoned(&engine.playback);
+            if pb.status == PlaybackStatus::Loading {
+                return;
+            }
+            let target = if playing {
+                PlaybackStatus::Playing
+            } else if !wants_play && pb.status == PlaybackStatus::Playing {
+                PlaybackStatus::Paused
+            } else {
+                pb.status
+            };
+            if pb.status != target
+                && (pb.status == PlaybackStatus::Playing || pb.status == PlaybackStatus::Paused)
+            {
+                pb.status = target;
+                drop(pb);
+                engine.emit_playback();
+            }
+        });
+    }))
+    .is_err()
+    {
+        tracing::error!("panic caught in nativeSyncPlayback");
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -823,13 +947,19 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativePlaybackError<'loc
     _class: JClass<'local>,
     message: JString<'local>,
 ) {
-    let Some(rt) = RUNTIME.get() else {
-        return;
-    };
-    let Ok(msg) = read_jstring(&mut env, message) else {
-        return;
-    };
-    rt.engine.set_playback_error(msg);
+    if catch_unwind(AssertUnwindSafe(|| {
+        let Some(rt) = RUNTIME.get() else {
+            return;
+        };
+        let Ok(msg) = read_jstring(&mut env, message) else {
+            return;
+        };
+        rt.engine.set_playback_error(msg);
+    }))
+    .is_err()
+    {
+        tracing::error!("panic caught in nativePlaybackError");
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -839,21 +969,27 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeBgReady<'local>(
     ok: jboolean,
     error: JString<'local>,
 ) {
-    let Some(rt) = RUNTIME.get() else {
-        return;
-    };
-    if ok != 0 {
-        tracing::info!("Android BotGuard worker reported ready");
-        rt.engine.proxy.set_bg_ready(Ok(()));
-    } else {
-        let msg = if error.is_null() {
-            "BotGuard initialization failed".to_string()
-        } else {
-            read_jstring(&mut env, error)
-                .unwrap_or_else(|_| "BotGuard initialization failed".to_string())
+    if catch_unwind(AssertUnwindSafe(|| {
+        let Some(rt) = RUNTIME.get() else {
+            return;
         };
-        tracing::warn!(error = %msg, "Android BotGuard worker init error");
-        rt.engine.proxy.set_bg_ready(Err(msg));
+        if ok != 0 {
+            tracing::info!("Android BotGuard worker reported ready");
+            rt.engine.proxy.set_bg_ready(Ok(()));
+        } else {
+            let msg = if error.is_null() {
+                "BotGuard initialization failed".to_string()
+            } else {
+                read_jstring(&mut env, error)
+                    .unwrap_or_else(|_| "BotGuard initialization failed".to_string())
+            };
+            tracing::warn!(error = %msg, "Android BotGuard worker init error");
+            rt.engine.proxy.set_bg_ready(Err(msg));
+        }
+    }))
+    .is_err()
+    {
+        tracing::error!("panic caught in nativeBgReady");
     }
 }
 
@@ -866,32 +1002,38 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeBgMinted<'local>(
     token: JString<'local>,
     error: JString<'local>,
 ) {
-    let Some(rt) = RUNTIME.get() else {
-        return;
-    };
-    let Ok(id) = read_jstring(&mut env, req_id) else {
-        return;
-    };
-    if ok != 0 {
-        let tok = if token.is_null() {
-            String::new()
-        } else {
-            read_jstring(&mut env, token).unwrap_or_default()
+    if catch_unwind(AssertUnwindSafe(|| {
+        let Some(rt) = RUNTIME.get() else {
+            return;
         };
-        if tok.is_empty() {
-            rt.engine
-                .proxy
-                .complete_bg_mint(&id, Err("Missing minted WebPO token".to_string()));
+        let Ok(id) = read_jstring(&mut env, req_id) else {
+            return;
+        };
+        if ok != 0 {
+            let tok = if token.is_null() {
+                String::new()
+            } else {
+                read_jstring(&mut env, token).unwrap_or_default()
+            };
+            if tok.is_empty() {
+                rt.engine
+                    .proxy
+                    .complete_bg_mint(&id, Err("Missing minted WebPO token".to_string()));
+            } else {
+                rt.engine.proxy.complete_bg_mint(&id, Ok(tok));
+            }
         } else {
-            rt.engine.proxy.complete_bg_mint(&id, Ok(tok));
+            let msg = if error.is_null() {
+                "WebPO mint failed".to_string()
+            } else {
+                read_jstring(&mut env, error).unwrap_or_else(|_| "WebPO mint failed".to_string())
+            };
+            rt.engine.proxy.complete_bg_mint(&id, Err(msg));
         }
-    } else {
-        let msg = if error.is_null() {
-            "WebPO mint failed".to_string()
-        } else {
-            read_jstring(&mut env, error).unwrap_or_else(|_| "WebPO mint failed".to_string())
-        };
-        rt.engine.proxy.complete_bg_mint(&id, Err(msg));
+    }))
+    .is_err()
+    {
+        tracing::error!("panic caught in nativeBgMinted");
     }
 }
 
@@ -941,14 +1083,20 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeWatchSabr<'local>(
     payload: JString<'local>,
     error: JString<'local>,
 ) {
-    handle_bg_payload_callback(
-        &mut env,
-        req_id,
-        ok,
-        payload,
-        error,
-        "watch SABR extraction",
-    );
+    if catch_unwind(AssertUnwindSafe(|| {
+        handle_bg_payload_callback(
+            &mut env,
+            req_id,
+            ok,
+            payload,
+            error,
+            "watch SABR extraction",
+        );
+    }))
+    .is_err()
+    {
+        tracing::error!("panic caught in nativeWatchSabr");
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -960,7 +1108,13 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeSabrFetch<'local>(
     payload: JString<'local>,
     error: JString<'local>,
 ) {
-    handle_bg_payload_callback(&mut env, req_id, ok, payload, error, "SABR WebView fetch");
+    if catch_unwind(AssertUnwindSafe(|| {
+        handle_bg_payload_callback(&mut env, req_id, ok, payload, error, "SABR WebView fetch");
+    }))
+    .is_err()
+    {
+        tracing::error!("panic caught in nativeSabrFetch");
+    }
 }
 
 fn finish_jstring(env: &mut JNIEnv<'_>, result: Result<String, String>) -> jstring {
@@ -1049,54 +1203,59 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeGetLibrarySnapshot
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let res = (|| -> Result<String, String> {
-        let rt = RUNTIME
-            .get()
-            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
-        let liked = rt.engine.db.list_liked_tracks().unwrap_or_default();
-        let history = rt.engine.db.list_history(30).unwrap_or_default();
-        let raw_playlists = rt.engine.db.list_playlists().unwrap_or_default();
-        let playlists = raw_playlists
-            .into_iter()
-            .map(|playlist| {
-                let cover_url = rt
-                    .engine
-                    .db
-                    .get_playlist_detail(&playlist.id)
-                    .ok()
-                    .and_then(|d| {
-                        d.tracks
-                            .into_iter()
-                            .find_map(|t| t.thumbnail_url.filter(|u| !u.is_empty()))
-                    });
-                PlaylistPreviewJson {
-                    playlist,
-                    cover_url,
-                }
-            })
-            .collect();
+    match catch_unwind(AssertUnwindSafe(|| {
+        let res = (|| -> Result<String, String> {
+            let rt = RUNTIME
+                .get()
+                .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+            let liked = rt.engine.db.list_liked_tracks().unwrap_or_default();
+            let history = rt.engine.db.list_history(30).unwrap_or_default();
+            let raw_playlists = rt.engine.db.list_playlists().unwrap_or_default();
+            let playlists = raw_playlists
+                .into_iter()
+                .map(|playlist| {
+                    let cover_url = rt
+                        .engine
+                        .db
+                        .get_playlist_detail(&playlist.id)
+                        .ok()
+                        .and_then(|d| {
+                            d.tracks
+                                .into_iter()
+                                .find_map(|t| t.thumbnail_url.filter(|u| !u.is_empty()))
+                        });
+                    PlaylistPreviewJson {
+                        playlist,
+                        cover_url,
+                    }
+                })
+                .collect();
 
-        let pb = rt.engine.playback.lock().expect("pb mutex").clone();
-        let current_liked = pb
-            .current_track
-            .as_ref()
-            .map(|t| rt.engine.db.is_liked(&t.id).unwrap_or(false))
-            .unwrap_or(false);
+            let pb = lock_unpoisoned(&rt.engine.playback).clone();
+            let current_liked = pb
+                .current_track
+                .as_ref()
+                .map(|t| rt.engine.db.is_liked(&t.id).unwrap_or(false))
+                .unwrap_or(false);
 
-        let snap = LibrarySnapshotJson {
-            liked,
-            playlists,
-            history,
-            queue: pb.queue,
-            queue_index: pb.queue_index,
-            current_track: pb.current_track,
-            current_liked,
-            shuffle: pb.shuffle,
-            repeat: pb.repeat,
-        };
-        serde_json::to_string(&snap).map_err(|e| e.to_string())
-    })();
-    finish_jstring(&mut env, res)
+            let snap = LibrarySnapshotJson {
+                liked,
+                playlists,
+                history,
+                queue: pb.queue,
+                queue_index: pb.queue_index,
+                current_track: pb.current_track,
+                current_liked,
+                shuffle: pb.shuffle,
+                repeat: pb.repeat,
+            };
+            serde_json::to_string(&snap).map_err(|e| e.to_string())
+        })();
+        finish_jstring(&mut env, res)
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => jni_panic_json_result(&mut env, "nativeGetLibrarySnapshotJson"),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1104,45 +1263,55 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeGetHomeTracksJson<
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let res = (|| -> Result<String, String> {
-        let rt = RUNTIME
-            .get()
-            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
-        let engine = Arc::clone(&rt.engine);
-        let tracks = rt.tokio.block_on(async move {
-            let mut merged = Vec::new();
-            let mut seen = HashSet::new();
+    match catch_unwind(AssertUnwindSafe(|| {
+        let res = (|| -> Result<String, String> {
+            let rt = RUNTIME
+                .get()
+                .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+            let engine = Arc::clone(&rt.engine);
+            let tracks = block_on_with_timeout(
+                &rt.tokio,
+                JNI_BLOCK_TIMEOUT,
+                async move {
+                    let mut merged = Vec::new();
+                    let mut seen = HashSet::new();
 
-            if let Ok(history) = engine.list_history(Some(10)).await {
-                for t in history {
-                    if seen.insert(t.id.clone()) {
-                        merged.push(t);
-                    }
-                }
-            }
-            if let Ok(charts) = engine.get_home_recommendations().await {
-                for t in charts {
-                    if seen.insert(t.id.clone()) {
-                        merged.push(t);
-                    }
-                }
-            }
-            if merged.is_empty() {
-                if let Ok(liked) = engine.list_liked_tracks().await {
-                    for t in liked {
-                        if seen.insert(t.id.clone()) {
-                            merged.push(t);
+                    if let Ok(history) = engine.list_history(Some(10)).await {
+                        for t in history {
+                            if seen.insert(t.id.clone()) {
+                                merged.push(t);
+                            }
                         }
                     }
-                }
-            }
-            merged.truncate(32);
-            merged
-        });
-        *rt.cached_home.lock().expect("cached_home mutex") = tracks.clone();
-        serde_json::to_string(&tracks).map_err(|e| e.to_string())
-    })();
-    finish_jstring(&mut env, res)
+                    if let Ok(charts) = engine.get_home_recommendations().await {
+                        for t in charts {
+                            if seen.insert(t.id.clone()) {
+                                merged.push(t);
+                            }
+                        }
+                    }
+                    if merged.is_empty() {
+                        if let Ok(liked) = engine.list_liked_tracks().await {
+                            for t in liked {
+                                if seen.insert(t.id.clone()) {
+                                    merged.push(t);
+                                }
+                            }
+                        }
+                    }
+                    merged.truncate(32);
+                    Ok(merged)
+                },
+                "get_home_tracks",
+            )?;
+            *lock_unpoisoned(&rt.cached_home) = tracks.clone();
+            serde_json::to_string(&tracks).map_err(|e| e.to_string())
+        })();
+        finish_jstring(&mut env, res)
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => jni_panic_json_result(&mut env, "nativeGetHomeTracksJson"),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1151,19 +1320,24 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeGetPlaylistDetailJ
     _class: JClass<'local>,
     playlist_id: JString<'local>,
 ) -> jstring {
-    let res = (|| -> Result<String, String> {
-        let pid = read_jstring(&mut env, playlist_id)?;
-        let rt = RUNTIME
-            .get()
-            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
-        let detail = rt
-            .engine
-            .db
-            .get_playlist_detail(&pid)
-            .map_err(|e| e.to_string())?;
-        serde_json::to_string(&detail).map_err(|e| e.to_string())
-    })();
-    finish_jstring(&mut env, res)
+    match catch_unwind(AssertUnwindSafe(|| {
+        let res = (|| -> Result<String, String> {
+            let pid = read_jstring(&mut env, playlist_id)?;
+            let rt = RUNTIME
+                .get()
+                .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+            let detail = rt
+                .engine
+                .db
+                .get_playlist_detail(&pid)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string(&detail).map_err(|e| e.to_string())
+        })();
+        finish_jstring(&mut env, res)
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => jni_panic_json_result(&mut env, "nativeGetPlaylistDetailJson"),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1172,25 +1346,33 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeSearchTracksJson<'
     _class: JClass<'local>,
     query: JString<'local>,
 ) -> jstring {
-    let res = (|| -> Result<String, String> {
-        let q = read_jstring(&mut env, query)?;
-        let rt = RUNTIME
-            .get()
-            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
-        let engine = Arc::clone(&rt.engine);
-        let q_clone = q.clone();
-        let mut tracks = rt
-            .tokio
-            .block_on(async move { engine.search_music(q_clone).await })
+    match catch_unwind(AssertUnwindSafe(|| {
+        let res = (|| -> Result<String, String> {
+            let q = read_jstring(&mut env, query)?;
+            let rt = RUNTIME
+                .get()
+                .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+            let engine = Arc::clone(&rt.engine);
+            let q_clone = q.clone();
+            let mut tracks = block_on_with_timeout(
+                &rt.tokio,
+                JNI_BLOCK_TIMEOUT,
+                async move { engine.search_music(q_clone).await },
+                "search_tracks",
+            )
             .unwrap_or_default();
-        if tracks.is_empty() {
-            tracks = search_local_library(&rt.engine, &q);
-        }
-        tracks.truncate(25);
-        *rt.cached_search.lock().expect("cached_search mutex") = tracks.clone();
-        serde_json::to_string(&tracks).map_err(|e| e.to_string())
-    })();
-    finish_jstring(&mut env, res)
+            if tracks.is_empty() {
+                tracks = search_local_library(&rt.engine, &q);
+            }
+            tracks.truncate(25);
+            *lock_unpoisoned(&rt.cached_search) = tracks.clone();
+            serde_json::to_string(&tracks).map_err(|e| e.to_string())
+        })();
+        finish_jstring(&mut env, res)
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => jni_panic_json_result(&mut env, "nativeSearchTracksJson"),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1200,178 +1382,177 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativePlayMediaItem<'loc
     media_id: JString<'local>,
     search_query: JString<'local>,
 ) -> jstring {
-    let res = (|| -> Result<String, String> {
-        let mid = if media_id.is_null() {
-            String::new()
-        } else {
-            read_jstring(&mut env, media_id)?
-        };
-        let sq = if search_query.is_null() {
-            String::new()
-        } else {
-            read_jstring(&mut env, search_query)?
-        };
-        let rt = RUNTIME
-            .get()
-            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
-        let engine = Arc::clone(&rt.engine);
-        let home_snapshot = rt.cached_home.lock().expect("cached_home mutex").clone();
-        let search_snapshot = rt
-            .cached_search
-            .lock()
-            .expect("cached_search mutex")
-            .clone();
+    match catch_unwind(AssertUnwindSafe(|| {
+        let res = (|| -> Result<String, String> {
+            let mid = if media_id.is_null() {
+                String::new()
+            } else {
+                read_jstring(&mut env, media_id)?
+            };
+            let sq = if search_query.is_null() {
+                String::new()
+            } else {
+                read_jstring(&mut env, search_query)?
+            };
+            let rt = RUNTIME
+                .get()
+                .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+            let engine = Arc::clone(&rt.engine);
+            let home_snapshot = lock_unpoisoned(&rt.cached_home).clone();
+            let search_snapshot = lock_unpoisoned(&rt.cached_search).clone();
 
-        let dispatch_res = rt.tokio.block_on(async move {
-            let trimmed_sq = sq.trim();
-            if !trimmed_sq.is_empty() {
-                let mut results = engine
-                    .search_music(trimmed_sq.to_string())
-                    .await
-                    .unwrap_or_default();
-                if results.is_empty() {
-                    results = search_local_library(&engine, trimmed_sq);
-                }
-                let first = results
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| format!("No tracks found for \"{trimmed_sq}\""))?;
-                return engine.play_track(first, Some(results), Some(0)).await;
-            }
-
-            if mid == "action:shuffle_liked" {
-                let liked = engine.list_liked_tracks().await?;
-                let first = liked
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| "No liked tracks to shuffle".to_string())?;
-                {
-                    let mut q = engine.queue.lock().expect("queue mutex");
-                    if !q.shuffle() {
-                        q.toggle_shuffle();
+            let dispatch_res = block_on_with_timeout(
+                &rt.tokio,
+                JNI_BLOCK_TIMEOUT,
+                async move {
+                    let trimmed_sq = sq.trim();
+                    if !trimmed_sq.is_empty() {
+                        let mut results = engine
+                            .search_music(trimmed_sq.to_string())
+                            .await
+                            .unwrap_or_default();
+                        if results.is_empty() {
+                            results = search_local_library(&engine, trimmed_sq);
+                        }
+                        let first = results
+                            .first()
+                            .cloned()
+                            .ok_or_else(|| format!("No tracks found for \"{trimmed_sq}\""))?;
+                        return engine.play_track(first, Some(results), Some(0)).await;
                     }
-                    engine.playback.lock().expect("pb mutex").shuffle = q.shuffle();
-                }
-                return engine.play_track(first, Some(liked), Some(0)).await;
-            }
 
-            if let Some(pid) = mid.strip_prefix("action:shuffle_playlist:") {
-                let detail = engine.get_playlist_detail(pid.to_string()).await?;
-                let first = detail
-                    .tracks
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| "Playlist is empty".to_string())?;
-                {
-                    let mut q = engine.queue.lock().expect("queue mutex");
-                    if !q.shuffle() {
-                        q.toggle_shuffle();
-                    }
-                    engine.playback.lock().expect("pb mutex").shuffle = q.shuffle();
-                }
-                return engine.play_track(first, Some(detail.tracks), Some(0)).await;
-            }
-
-            if let Some(rest) = mid.strip_prefix("track:queue:") {
-                if let Some((idx_str, track_id)) = rest.split_once(':') {
-                    let target_idx = idx_str.parse::<usize>().ok();
-                    let found = {
-                        let mut q = engine.queue.lock().expect("queue mutex");
-                        let resolved_idx = target_idx
-                            .filter(|&i| q.tracks().get(i).map(|t| t.id.as_str()) == Some(track_id))
-                            .or_else(|| q.tracks().iter().position(|t| t.id == track_id));
-                        resolved_idx.and_then(|i| q.jump_to(i).cloned())
-                    };
-                    if let Some(track) = found {
-                        return engine.play_track(track.clone(), None, None).await;
-                    }
-                }
-            }
-
-            if let Some(rest) = mid.strip_prefix("track:playlist:") {
-                if let Some((pid, track_id)) = rest.split_once(':') {
-                    let detail = engine.get_playlist_detail(pid.to_string()).await?;
-                    if let Some((idx, track)) = detail
-                        .tracks
-                        .iter()
-                        .enumerate()
-                        .find(|(_, t)| t.id == track_id)
-                    {
+                    if mid == "action:shuffle_liked" {
+                        let liked = engine.list_liked_tracks().await?;
+                        if liked.is_empty() {
+                            return Err("No liked tracks to shuffle".to_string());
+                        }
+                        let start_idx = rand::rng().random_range(0..liked.len());
+                        let first = liked[start_idx].clone();
+                        {
+                            let mut q = lock_unpoisoned(&engine.queue);
+                            if !q.shuffle() {
+                                q.toggle_shuffle();
+                            }
+                            lock_unpoisoned(&engine.playback).shuffle = q.shuffle();
+                        }
                         return engine
-                            .play_track(track.clone(), Some(detail.tracks), Some(idx))
+                            .play_track(first, Some(liked), Some(start_idx))
                             .await;
                     }
-                }
-            }
 
-            if let Some(track_id) = mid.strip_prefix("track:liked:") {
-                let liked = engine.list_liked_tracks().await?;
-                if let Some((idx, track)) = liked.iter().enumerate().find(|(_, t)| t.id == track_id)
-                {
-                    return engine
-                        .play_track(track.clone(), Some(liked), Some(idx))
-                        .await;
-                }
-            }
+                    if let Some(pid) = mid.strip_prefix("action:shuffle_playlist:") {
+                        let detail = engine.get_playlist_detail(pid.to_string()).await?;
+                        if detail.tracks.is_empty() {
+                            return Err("Playlist is empty".to_string());
+                        }
+                        let start_idx = rand::rng().random_range(0..detail.tracks.len());
+                        let first = detail.tracks[start_idx].clone();
+                        {
+                            let mut q = lock_unpoisoned(&engine.queue);
+                            if !q.shuffle() {
+                                q.toggle_shuffle();
+                            }
+                            lock_unpoisoned(&engine.playback).shuffle = q.shuffle();
+                        }
+                        return engine
+                            .play_track(first, Some(detail.tracks), Some(start_idx))
+                            .await;
+                    }
 
-            if let Some(track_id) = mid.strip_prefix("track:home:") {
-                if let Some((idx, track)) = home_snapshot
-                    .iter()
-                    .enumerate()
-                    .find(|(_, t)| t.id == track_id)
-                {
-                    return engine
-                        .play_track(track.clone(), Some(home_snapshot), Some(idx))
-                        .await;
-                }
-                let history = engine.list_history(Some(30)).await.unwrap_or_default();
-                if let Some((idx, track)) =
-                    history.iter().enumerate().find(|(_, t)| t.id == track_id)
-                {
-                    return engine
-                        .play_track(track.clone(), Some(history), Some(idx))
-                        .await;
-                }
-            }
+                    if let Some(rest) = mid.strip_prefix("track:queue:") {
+                        if let Some((idx_str, track_id)) = rest.split_once(':') {
+                            let target_idx = idx_str.parse::<usize>().ok();
+                            let resolved_idx = {
+                                let q = lock_unpoisoned(&engine.queue);
+                                target_idx
+                                    .filter(|&i| {
+                                        q.tracks().get(i).map(|t| t.id.as_str()) == Some(track_id)
+                                    })
+                                    .or_else(|| q.tracks().iter().position(|t| t.id == track_id))
+                            };
+                            if let Some(idx) = resolved_idx {
+                                return engine.jump_to_queue_index(idx, false).await;
+                            }
+                        }
+                    }
 
-            if let Some(track_id) = mid.strip_prefix("track:search:") {
-                if let Some((idx, track)) = search_snapshot
-                    .iter()
-                    .enumerate()
-                    .find(|(_, t)| t.id == track_id)
-                {
-                    return engine
-                        .play_track(track.clone(), Some(search_snapshot), Some(idx))
-                        .await;
-                }
-            }
+                    if let Some(rest) = mid.strip_prefix("track:playlist:") {
+                        if let Some((pid, track_id)) = rest.split_once(':') {
+                            let detail = engine.get_playlist_detail(pid.to_string()).await?;
+                            if let Some((idx, track)) = detail
+                                .tracks
+                                .iter()
+                                .enumerate()
+                                .find(|(_, t)| t.id == track_id)
+                            {
+                                return engine
+                                    .play_track(track.clone(), Some(detail.tracks), Some(idx))
+                                    .await;
+                            }
+                        }
+                    }
 
-            // Fallback: treat raw ID or suffix as video/track ID or search
-            let candidate_id = mid.rsplit(':').next().unwrap_or(&mid);
-            let mut results = engine.search_music(candidate_id.to_string()).await?;
-            let found = results
-                .iter()
-                .position(|t| t.id == candidate_id)
-                .unwrap_or(0);
-            if results.is_empty() {
-                return Err(format!("Track not found: {mid}"));
-            }
-            let track = results.remove(found);
-            let mut queue = Vec::with_capacity(results.len() + 1);
-            queue.push(track.clone());
-            queue.extend(results);
-            engine.play_track(track, Some(queue), Some(0)).await
-        })?;
+                    if let Some(track_id) = mid.strip_prefix("track:liked:") {
+                        let liked = engine.list_liked_tracks().await?;
+                        if let Some((idx, track)) =
+                            liked.iter().enumerate().find(|(_, t)| t.id == track_id)
+                        {
+                            return engine
+                                .play_track(track.clone(), Some(liked), Some(idx))
+                                .await;
+                        }
+                    }
 
-        let out = PlayItemResultJson {
-            ok: true,
-            track: dispatch_res.state.current_track,
-            stream_url: dispatch_res.state.stream_info.map(|s| s.proxy_url),
-            needs_sabr: dispatch_res.needs_sabr,
-        };
-        serde_json::to_string(&out).map_err(|e| e.to_string())
-    })();
-    finish_jstring(&mut env, res)
+                    if let Some(track_id) = mid.strip_prefix("track:home:") {
+                        if let Some((idx, track)) = home_snapshot
+                            .iter()
+                            .enumerate()
+                            .find(|(_, t)| t.id == track_id)
+                        {
+                            return engine
+                                .play_track(track.clone(), Some(home_snapshot), Some(idx))
+                                .await;
+                        }
+                        let history = engine.list_history(Some(30)).await.unwrap_or_default();
+                        if let Some((idx, track)) =
+                            history.iter().enumerate().find(|(_, t)| t.id == track_id)
+                        {
+                            return engine
+                                .play_track(track.clone(), Some(history), Some(idx))
+                                .await;
+                        }
+                    }
+
+                    if let Some(track_id) = mid.strip_prefix("track:search:") {
+                        if let Some((idx, track)) = search_snapshot
+                            .iter()
+                            .enumerate()
+                            .find(|(_, t)| t.id == track_id)
+                        {
+                            return engine
+                                .play_track(track.clone(), Some(search_snapshot), Some(idx))
+                                .await;
+                        }
+                    }
+
+                    Err(format!("Unknown media item: {mid}"))
+                },
+                "play_media_item",
+            )?;
+
+            let out = PlayItemResultJson {
+                ok: true,
+                track: dispatch_res.state.current_track,
+                stream_url: dispatch_res.state.stream_info.map(|s| s.proxy_url),
+                needs_sabr: dispatch_res.needs_sabr,
+            };
+            serde_json::to_string(&out).map_err(|e| e.to_string())
+        })();
+        finish_jstring(&mut env, res)
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => jni_panic_json_result(&mut env, "nativePlayMediaItem"),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1380,32 +1561,35 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeJumpQueueIndex<'lo
     _class: JClass<'local>,
     index: jni::sys::jint,
 ) -> jstring {
-    let res = (|| -> Result<String, String> {
-        let rt = RUNTIME
-            .get()
-            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
-        let idx = index.max(0) as usize;
-        let engine = Arc::clone(&rt.engine);
-        let dispatch_res = rt.tokio.block_on(async move {
-            let (tracks, chosen) = {
-                let mut q = engine.queue.lock().expect("queue mutex");
-                let track = q
-                    .jump_to(idx)
-                    .cloned()
-                    .ok_or_else(|| "Invalid queue index".to_string())?;
-                (q.tracks().to_vec(), track)
+    match catch_unwind(AssertUnwindSafe(|| {
+        let res = (|| -> Result<String, String> {
+            let rt = RUNTIME
+                .get()
+                .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+            if index < 0 {
+                return Err("Invalid queue index".to_string());
+            }
+            let idx = index as usize;
+            let engine = Arc::clone(&rt.engine);
+            let dispatch_res = block_on_with_timeout(
+                &rt.tokio,
+                JNI_BLOCK_TIMEOUT,
+                async move { engine.jump_to_queue_index(idx, false).await },
+                "jump_queue_index",
+            )?;
+            let out = PlayItemResultJson {
+                ok: true,
+                track: dispatch_res.state.current_track,
+                stream_url: dispatch_res.state.stream_info.map(|s| s.proxy_url),
+                needs_sabr: dispatch_res.needs_sabr,
             };
-            engine.play_track(chosen, Some(tracks), Some(idx)).await
-        })?;
-        let out = PlayItemResultJson {
-            ok: true,
-            track: dispatch_res.state.current_track,
-            stream_url: dispatch_res.state.stream_info.map(|s| s.proxy_url),
-            needs_sabr: dispatch_res.needs_sabr,
-        };
-        serde_json::to_string(&out).map_err(|e| e.to_string())
-    })();
-    finish_jstring(&mut env, res)
+            serde_json::to_string(&out).map_err(|e| e.to_string())
+        })();
+        finish_jstring(&mut env, res)
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => jni_panic_json_result(&mut env, "nativeJumpQueueIndex"),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1413,27 +1597,37 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeToggleLikeCurrent<
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    let Some(rt) = RUNTIME.get() else {
-        return 0;
-    };
-    let current = rt
-        .engine
-        .playback
-        .lock()
-        .expect("pb mutex")
-        .current_track
-        .clone();
-    let Some(track) = current else {
-        return 0;
-    };
-    let engine = Arc::clone(&rt.engine);
-    let liked = rt
-        .tokio
-        .block_on(async move { engine.toggle_like(track).await })
-        .unwrap_or(false);
-    let pb = rt.engine.playback.lock().expect("pb mutex").clone();
-    rt.sink.push_metadata_snapshot(&pb, liked);
-    if liked { 1 } else { 0 }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(rt) = RUNTIME.get() else {
+            return 0;
+        };
+        let current = lock_unpoisoned(&rt.engine.playback).current_track.clone();
+        let Some(track) = current else {
+            return 0;
+        };
+        let track_id = track.id.clone();
+        let engine = Arc::clone(&rt.engine);
+        let liked = match block_on_with_timeout(
+            &rt.tokio,
+            JNI_BLOCK_TIMEOUT,
+            async move { engine.toggle_like(track).await },
+            "toggle_like_current",
+        ) {
+            Ok(val) => val,
+            Err(err) => {
+                tracing::warn!(error = %err, "nativeToggleLikeCurrent failed");
+                return 0;
+            }
+        };
+        rt.sink.set_cached_like(&track_id, liked);
+        let pb = lock_unpoisoned(&rt.engine.playback).clone();
+        rt.sink.push_metadata_snapshot(&pb, liked);
+        if liked { 1 } else { 0 }
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("panic caught in nativeToggleLikeCurrent");
+        0
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1441,16 +1635,25 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeToggleShuffle<'loc
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    let Some(rt) = RUNTIME.get() else {
-        return 0;
-    };
-    let engine = Arc::clone(&rt.engine);
-    let shuffle = rt
-        .tokio
-        .block_on(async move { engine.toggle_shuffle().await })
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(rt) = RUNTIME.get() else {
+            return 0;
+        };
+        let engine = Arc::clone(&rt.engine);
+        let shuffle = block_on_with_timeout(
+            &rt.tokio,
+            JNI_BLOCK_TIMEOUT,
+            async move { engine.toggle_shuffle().await },
+            "toggle_shuffle",
+        )
         .map(|pb| pb.shuffle)
         .unwrap_or(false);
-    if shuffle { 1 } else { 0 }
+        if shuffle { 1 } else { 0 }
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("panic caught in nativeToggleShuffle");
+        0
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1458,23 +1661,31 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeCycleRepeat<'local
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let res = (|| -> Result<String, String> {
-        let rt = RUNTIME
-            .get()
-            .ok_or_else(|| "Tunify engine not initialized".to_string())?;
-        let engine = Arc::clone(&rt.engine);
-        let repeat = rt
-            .tokio
-            .block_on(async move { engine.cycle_repeat().await })?
+    match catch_unwind(AssertUnwindSafe(|| {
+        let res = (|| -> Result<String, String> {
+            let rt = RUNTIME
+                .get()
+                .ok_or_else(|| "Tunify engine not initialized".to_string())?;
+            let engine = Arc::clone(&rt.engine);
+            let repeat = block_on_with_timeout(
+                &rt.tokio,
+                JNI_BLOCK_TIMEOUT,
+                async move { engine.cycle_repeat().await },
+                "cycle_repeat",
+            )?
             .repeat;
-        let label = match repeat {
-            RepeatMode::Off => "off",
-            RepeatMode::All => "all",
-            RepeatMode::One => "one",
-        };
-        Ok(label.to_string())
-    })();
-    finish_jstring(&mut env, res)
+            let label = match repeat {
+                RepeatMode::Off => "off",
+                RepeatMode::All => "all",
+                RepeatMode::One => "one",
+            };
+            Ok(label.to_string())
+        })();
+        finish_jstring(&mut env, res)
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => jni_panic_json_result(&mut env, "nativeCycleRepeat"),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1482,32 +1693,35 @@ pub extern "system" fn Java_dev_tunify_app_TunifyNative_nativeStartCurrentTrackR
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    let Some(rt) = RUNTIME.get() else {
-        return 0;
-    };
-    let current = rt
-        .engine
-        .playback
-        .lock()
-        .expect("pb mutex")
-        .current_track
-        .clone();
-    let Some(track) = current else {
-        return 0;
-    };
-    let engine = Arc::clone(&rt.engine);
-    let ok = rt
-        .tokio
-        .block_on(async move {
-            let radio = engine.get_track_radio(track.id.clone()).await?;
-            if radio.is_empty() {
-                return Err("No radio tracks returned".to_string());
-            }
-            engine
-                .replace_queue_preserving_current(track, radio)
-                .await?;
-            Ok::<_, String>(())
-        })
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(rt) = RUNTIME.get() else {
+            return 0;
+        };
+        let current = lock_unpoisoned(&rt.engine.playback).current_track.clone();
+        let Some(track) = current else {
+            return 0;
+        };
+        let engine = Arc::clone(&rt.engine);
+        let ok = block_on_with_timeout(
+            &rt.tokio,
+            JNI_BLOCK_TIMEOUT,
+            async move {
+                let radio = engine.get_track_radio(track.id.clone()).await?;
+                if radio.is_empty() {
+                    return Err("No radio tracks returned".to_string());
+                }
+                engine
+                    .replace_queue_preserving_current(track, radio)
+                    .await?;
+                Ok::<_, String>(())
+            },
+            "start_current_track_radio",
+        )
         .is_ok();
-    if ok { 1 } else { 0 }
+        if ok { 1 } else { 0 }
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("panic caught in nativeStartCurrentTrackRadio");
+        0
+    })
 }

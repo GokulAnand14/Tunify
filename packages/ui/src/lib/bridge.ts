@@ -24,6 +24,23 @@ export interface MobileAudioOptions {
   onError?: (trackId: string, message: string) => void;
 }
 
+export function isSafeExternalUrl(url: string): boolean {
+  if (!url || typeof url !== "string") return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return false;
+  }
+  if (parsed.username || parsed.password) {
+    return false;
+  }
+  return true;
+}
+
 export interface TunifyTransport {
   readonly kind: "tauri" | "capacitor" | "web";
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
@@ -45,12 +62,16 @@ export interface TunifyTransport {
   finishStreamSession?(videoId: string, fullBytes: Uint8Array, ext: string): Promise<void>;
   abortStreamSession?(videoId: string): void;
   fallbackPlayTrack?(track: Track): Promise<PlaybackState | null>;
-  checkForDesktopUpdate?(): Promise<UpdateInfo | null>;
-  installDesktopUpdate?(onProgress?: (progress: UpdateDownloadProgress) => void): Promise<void>;
+  checkForDesktopUpdate?(manifestUrl?: string): Promise<UpdateInfo | null>;
+  installDesktopUpdate?(
+    onProgress?: (progress: UpdateDownloadProgress) => void,
+    info?: UpdateInfo | null,
+  ): Promise<void>;
   installAppUpdate?(
     info: UpdateInfo,
     onProgress?: (progress: UpdateDownloadProgress) => void,
   ): Promise<void>;
+  applyWebUpdate?(): Promise<void>;
 }
 
 const fallbackTransport: TunifyTransport = {
@@ -62,6 +83,9 @@ const fallbackTransport: TunifyTransport = {
     return () => {};
   },
   async openExternalUrl(url: string): Promise<void> {
+    if (!isSafeExternalUrl(url)) {
+      throw new Error(`Blocked unsafe external URL: ${url}`);
+    }
     window.open(url, "_blank", "noopener,noreferrer");
   },
 };

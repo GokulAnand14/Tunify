@@ -1,6 +1,6 @@
 # Tunify
 
-**Current version:** v1.0.0 (Beta) (`1.0.0-beta` across desktop, Android, and web)
+**Current version:** v1.5.0 (Beta) (`1.5.0-beta` across desktop, Android, and web)
 
 Tunify is an open, ad-free, local-first music player for desktop, Android, and the web built with Rust, Tauri v2, Capacitor, and Svelte 5.
 
@@ -100,7 +100,7 @@ To publish a new release across desktop, Android, and web:
 2. Commit the version bump, then tag and push:
 
 ```bash
-git tag v1.0.0-beta
+git tag v1.5.0-beta
 git push origin main --tags
 ```
 

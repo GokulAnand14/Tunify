@@ -1,7 +1,7 @@
 {
   "name": "tunify-monorepo",
   "private": true,
-  "version": "1.0.0-beta",
+  "version": "1.5.0-beta",
   "license": "GPL-3.0-only",
   "packageManager": "pnpm@11.7.0",
   "scripts": {

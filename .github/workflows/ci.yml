@@ -37,6 +37,7 @@ jobs:
         run: |
           pnpm build:web
           pnpm build:mobile
+          pnpm build:site
 
   rust:
     name: Rust (${{ matrix.os }})

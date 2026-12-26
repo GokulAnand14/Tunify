@@ -3,26 +3,45 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#e5dec9" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="manifest" href="/manifest.webmanifest" />
     <title>Tunify Web — Open, Ad-Free Music Player</title>
     <meta
       name="description"
       content="Stream music ad-free in your browser with Tunify Web. Local IndexedDB library, synced lyrics, SponsorBlock skipping, and turntable deck."
     />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Tunify Web — Open, Ad-Free Music Player" />
+    <meta
+      property="og:description"
+      content="Stream music ad-free in your browser with Tunify Web. Local IndexedDB library, synced lyrics, SponsorBlock skipping, and turntable deck."
+    />
+    <meta property="og:image" content="/favicon.svg" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Tunify Web — Open, Ad-Free Music Player" />
+    <meta
+      name="twitter:description"
+      content="Stream music ad-free in your browser with Tunify Web. Local IndexedDB library, synced lyrics, SponsorBlock skipping, and turntable deck."
+    />
+    <script>
+      try {
+        var t = localStorage.getItem("tunify.deckTheme");
+        if (t === "paper" || t === "noir" || t === "crimson") {
+          document.documentElement.setAttribute("data-deck-theme", t);
+          var mc = document.querySelector('meta[name="theme-color"]');
+          if (mc) {
+            mc.setAttribute("content", t === "noir" ? "#121316" : t === "crimson" ? "#eb2d1e" : "#e5dec9");
+          }
+        }
+      } catch (e) {}
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
       rel="stylesheet"
-      media="print"
-      onload="this.media='all'"
     />
-    <noscript>
-      <link
-        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
-        rel="stylesheet"
-      />
-    </noscript>
   </head>
   <body>
     <div id="app"></div>

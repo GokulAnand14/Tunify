@@ -84,6 +84,11 @@
     if (e.pointerType === "touch") hoverRatio = null;
     onSeek(finalRatio * durationSecs);
   }
+
+  function handlePointerCancel() {
+    dragging = false;
+    hoverRatio = null;
+  }
 </script>
 
 <div class="wave-wrap" class:disabled>
@@ -102,10 +107,19 @@
     onpointermove={handlePointerMove}
     onpointerleave={() => (hoverRatio = null)}
     onpointerup={handlePointerUp}
+    onpointercancel={handlePointerCancel}
     onkeydown={(e) => {
       if (disabled || durationSecs <= 0) return;
-      if (e.key === "ArrowRight") onSeek(Math.min(durationSecs, positionSecs + 5));
-      if (e.key === "ArrowLeft") onSeek(Math.max(0, positionSecs - 5));
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        e.stopPropagation();
+        onSeek(Math.min(durationSecs, positionSecs + 5));
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        e.stopPropagation();
+        onSeek(Math.max(0, positionSecs - 5));
+      }
     }}
   >
     {#each bars as heightPct, i (i)}

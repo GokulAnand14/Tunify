@@ -30,7 +30,9 @@
 
   let resolvedSrc = $derived.by(() => {
     if (stage === "primary" && src) return src;
-    if (stage === "ytimg" && trackId) return `https://i.ytimg.com/vi/${trackId}/hqdefault.jpg`;
+    if (stage === "ytimg" && trackId) {
+      return `https://i.ytimg.com/vi/${encodeURIComponent(trackId)}/hqdefault.jpg`;
+    }
     return "";
   });
 
@@ -57,7 +59,7 @@
     <img
       src={resolvedSrc}
       {alt}
-      loading="eager"
+      loading="lazy"
       decoding="async"
       referrerpolicy="no-referrer"
       onerror={handleError}

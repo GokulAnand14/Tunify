@@ -26,7 +26,7 @@ TOOLCHAIN_ROOT="${NDK_ROOT}/toolchains/llvm/prebuilt/${HOST_TAG}"
 TOOLCHAIN_BIN="${TOOLCHAIN_ROOT}/bin"
 SYSROOT="${TOOLCHAIN_ROOT}/sysroot"
 CLANG_INCLUDE="$(ls -1d "${TOOLCHAIN_ROOT}/lib/clang/"*/include | sort -V | tail -n 1)"
-PROFILE="${TUNIFY_RUST_PROFILE:-debug}"
+PROFILE="${TUNIFY_RUST_PROFILE:-release}"
 ABIS="${TUNIFY_ANDROID_ABIS:-arm64-v8a,armeabi-v7a,x86_64}"
 JNI_LIBS_DIR="${MOBILE_DIR}/android/app/src/main/jniLibs"
 
@@ -37,21 +37,21 @@ build_abi() {
     arm64-v8a)
       rust_target="aarch64-linux-android"
       sysroot_triple="aarch64-linux-android"
-      clang_prefix="aarch64-linux-android24"
+      clang_prefix="aarch64-linux-android26"
       env_key="AARCH64_LINUX_ANDROID"
       cc_key="aarch64_linux_android"
       ;;
     armeabi-v7a)
       rust_target="armv7-linux-androideabi"
       sysroot_triple="arm-linux-androideabi"
-      clang_prefix="armv7a-linux-androideabi24"
+      clang_prefix="armv7a-linux-androideabi26"
       env_key="ARMV7_LINUX_ANDROIDEABI"
       cc_key="armv7_linux_androideabi"
       ;;
     x86_64)
       rust_target="x86_64-linux-android"
       sysroot_triple="x86_64-linux-android"
-      clang_prefix="x86_64-linux-android24"
+      clang_prefix="x86_64-linux-android26"
       env_key="X86_64_LINUX_ANDROID"
       cc_key="x86_64_linux_android"
       ;;
@@ -72,7 +72,7 @@ build_abi() {
   export "RANLIB_${cc_key}=${ranlib}"
   export "CARGO_TARGET_${env_key}_LINKER=${cc}"
   export "CARGO_TARGET_${env_key}_AR=${ar}"
-  export "BINDGEN_EXTRA_CLANG_ARGS_${cc_key}=--sysroot=${SYSROOT} -isystem ${CLANG_INCLUDE} -isystem ${SYSROOT}/usr/include -isystem ${SYSROOT}/usr/include/${sysroot_triple} -D__ANDROID_API__=24"
+  export "BINDGEN_EXTRA_CLANG_ARGS_${cc_key}=--sysroot=${SYSROOT} -isystem ${CLANG_INCLUDE} -isystem ${SYSROOT}/usr/include -isystem ${SYSROOT}/usr/include/${sysroot_triple} -D__ANDROID_API__=26"
 
   local flags=()
   if [[ "${PROFILE}" == "release" ]]; then

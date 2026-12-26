@@ -1,11 +1,16 @@
 import type {
   LyricLine,
   LyricsResult,
+  MatchConfidence,
   SearchSuggestions,
   SponsorSegment,
+  SpotifyEntityKind,
+  SpotifyImportProgress,
+  SpotifySkippedItem,
   Track,
 } from "@tunify/shared-types";
 import { Innertube, Platform, YTNodes } from "youtubei.js/web";
+import { dedupeTracks } from "../format";
 
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -82,16 +87,16 @@ function pickBestThumb(
   return best?.url;
 }
 
-function dedupeTracks(tracks: Track[]): Track[] {
-  const seen = new Set<string>();
-  const out: Track[] = [];
-  for (const t of tracks) {
-    if (t.id && !seen.has(t.id)) {
-      seen.add(t.id);
-      out.push(t);
-    }
+function setBoundedCache<T>(map: Map<string, T>, key: string, value: T, max = 100): void {
+  if (map.has(key)) {
+    map.delete(key);
   }
-  return out;
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
 }
 
 function parseDurationText(raw?: string): number {
@@ -359,6 +364,8 @@ export class WebYouTubeClient {
     const key = trimmed.toLowerCase();
     const cached = this.searchCache.get(key);
     if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+      this.searchCache.delete(key);
+      this.searchCache.set(key, cached);
       return cached.value;
     }
 
@@ -445,8 +452,7 @@ export class WebYouTubeClient {
       tracks = rankSearchTracks(tracks, trimmed);
     }
 
-    if (this.searchCache.size >= 100) this.searchCache.clear();
-    this.searchCache.set(key, { at: Date.now(), value: tracks });
+    setBoundedCache(this.searchCache, key, { at: Date.now(), value: tracks }, 100);
     return tracks;
   }
 
@@ -456,6 +462,8 @@ export class WebYouTubeClient {
     const key = trimmed.toLowerCase();
     const cached = this.suggestCache.get(key);
     if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+      this.suggestCache.delete(key);
+      this.suggestCache.set(key, cached);
       return cached.value;
     }
 
@@ -480,8 +488,7 @@ export class WebYouTubeClient {
       terms: terms.slice(0, 8),
       tracks: dedupeTracks(tracks),
     };
-    if (this.suggestCache.size >= 100) this.suggestCache.clear();
-    this.suggestCache.set(key, { at: Date.now(), value: result });
+    setBoundedCache(this.suggestCache, key, { at: Date.now(), value: result }, 100);
     return result;
   }
 
@@ -612,128 +619,79 @@ export class WebYouTubeClient {
     };
   }
 
-  async importSpotifyPlaylist(urlOrId: string): Promise<{
+  private async matchSpotifyItems(
+    parsed: {
+      kind: SpotifyEntityKind;
+      sourceId?: string;
+      name: string;
+      items: Array<{ title: string; artists: string[]; durationSecs: number }>;
+      skippedTracks: string[];
+      skippedItems: SpotifySkippedItem[];
+      sourceTotal: number;
+      truncatedAtLimit: boolean;
+    },
+    onProgress?: (progress: SpotifyImportProgress) => void,
+  ): Promise<{
+    kind: SpotifyEntityKind;
+    sourceId?: string;
     name: string;
     tracks: Track[];
+    matchedItems: Array<{
+      source: { title: string; artists: string[]; durationSecs: number };
+      track: Track;
+      score: number;
+      confidence: MatchConfidence;
+      alternatives: Track[];
+    }>;
     sourceTotal: number;
     skippedTracks: string[];
+    skippedItems: SpotifySkippedItem[];
     truncatedAtLimit: boolean;
   }> {
-    const extractId = (raw: string): string => {
-      const trimmed = raw.trim();
-      if (!trimmed) throw new Error("Spotify playlist URL or ID cannot be empty");
-      if (trimmed.startsWith("spotify:playlist:")) {
-        const id = trimmed.slice("spotify:playlist:".length).split(":")[0]?.trim() ?? "";
-        if (/^[A-Za-z0-9]{1,64}$/.test(id)) return id;
-        throw new Error("Invalid spotify:playlist URI");
-      }
-      if (/^https?:\/\//i.test(trimmed)) {
-        const parsed = new URL(trimmed);
-        const segs = parsed.pathname.split("/").filter(Boolean);
-        const idx = segs.indexOf("playlist");
-        if (idx >= 0 && segs[idx + 1] && /^[A-Za-z0-9]{1,64}$/.test(segs[idx + 1])) {
-          return segs[idx + 1];
-        }
-        throw new Error("Only Spotify playlist URLs (open.spotify.com/playlist/...) are supported");
-      }
-      if (/^[A-Za-z0-9]{15,64}$/.test(trimmed)) return trimmed;
-      throw new Error("Unrecognized Spotify playlist link");
-    };
-
-    let targetInput = urlOrId.trim();
-    if (/^https?:\/\/(spotify\.link|spoti\.fi)\//i.test(targetInput)) {
-      const res = await this.proxyFetch(targetInput);
-      if (res.url) targetInput = res.url;
-    }
-
-    const playlistId = extractId(targetInput);
-    const resp = await this.proxyFetch(`https://open.spotify.com/embed/playlist/${playlistId}`, {
-      headers: { "Accept-Language": "en-US,en;q=0.9" },
-    });
-    if (!resp.ok) {
-      throw new Error(`Spotify returned HTTP ${resp.status}. Make sure the playlist is public.`);
-    }
-
-    const html = await resp.text();
-    const match = html.match(/<script\s+id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
-    if (!match?.[1]) {
-      throw new Error("Could not parse Spotify playlist page");
-    }
-
-    const data = JSON.parse(match[1]) as {
-      props?: {
-        pageProps?: {
-          status?: number;
-          state?: {
-            data?: {
-              entity?: {
-                type?: string;
-                name?: string;
-                title?: string;
-                trackList?: Array<{
-                  title?: string;
-                  subtitle?: string;
-                  duration?: number;
-                  entityType?: string;
-                }>;
-              };
-            };
-          };
-        };
-      };
-    };
-
-    const pageProps = data.props?.pageProps;
-    if (pageProps?.status && pageProps.status >= 400) {
-      throw new Error(
-        "Spotify playlist was not found or is private. Only public Spotify playlists can be imported.",
-      );
-    }
-
-    const entity = pageProps?.state?.data?.entity;
-    const rawList = entity?.trackList ?? [];
-    if (!entity || rawList.length === 0) {
-      throw new Error("This Spotify playlist is empty or private/unavailable.");
-    }
-
-    const name = (entity.name || entity.title || "Spotify Playlist").trim();
-    const sourceTotal = rawList.length;
-    const truncatedAtLimit = sourceTotal >= 100;
-    const skippedTracks: string[] = [];
-    const items: Array<{ title: string; artists: string[]; durationSecs: number }> = [];
-
-    for (const item of rawList) {
-      const title = (item.title ?? "").trim();
-      if (!title) continue;
-      if (item.entityType && item.entityType !== "track") {
-        skippedTracks.push(`${title} (${item.entityType}, unsupported)`);
-        continue;
-      }
-      const artists = (item.subtitle ?? "")
-        .replace(/\u00a0/g, " ")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const durationSecs = item.duration ? Math.round(item.duration / 1000) : 0;
-      items.push({ title, artists, durationSecs });
-    }
-
     const stripFeat = (t: string) =>
-      t.replace(/\((?:feat|ft|with)\b[^)]*\)|\[(?:feat|ft|with)\b[^\]]*\]/gi, "").replace(/\s+/g, " ").trim();
-    const normTokens = (s: string) => s.toLowerCase().split(/[^a-z0-9]+/i).filter(Boolean);
-    const penaltyWords = ["cover", "karaoke", "instrumental", "slowed", "reverb", "nightcore", "8d", "remix", "live", "acoustic", "sped", "tutorial", "reaction", "parody"];
+      t
+        .replace(/\((?:feat|ft|with)\b[^)]*\)|\[(?:feat|ft|with)\b[^\]]*\]/gi, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    const normTokens = (s: string) =>
+      s
+        .toLowerCase()
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter(Boolean);
+    const penaltyWords = [
+      "cover",
+      "karaoke",
+      "instrumental",
+      "slowed",
+      "reverb",
+      "nightcore",
+      "8d",
+      "remix",
+      "live",
+      "acoustic",
+      "sped",
+      "tutorial",
+      "reaction",
+      "parody",
+    ];
+    const confidenceForScore = (score: number): MatchConfidence =>
+      score >= 80 ? "high" : score >= 50 ? "medium" : "low";
 
     const scoreCandidate = (
       sp: { title: string; artists: string[]; durationSecs: number },
       cand: Track,
     ): number => {
       const clean = stripFeat(sp.title);
-      const spNorm = normTokens(clean).join(" ");
-      const candNorm = normTokens(cand.title).join(" ");
       const spToks = normTokens(clean);
       const candToks = normTokens(cand.title);
+      const spNorm = spToks.join(" ");
+      const candNorm = candToks.join(" ");
       if (spToks.length === 0 || candToks.length === 0) return -100;
-      if (sp.durationSecs > 0 && cand.duration_secs > 0 && Math.abs(sp.durationSecs - cand.duration_secs) > 180) {
+      if (
+        sp.durationSecs > 0 &&
+        cand.duration_secs > 0 &&
+        Math.abs(sp.durationSecs - cand.duration_secs) > 180
+      ) {
         return -100;
       }
       let score = 0;
@@ -743,16 +701,27 @@ export class WebYouTubeClient {
       score += Math.floor((hits * 35) / Math.max(1, spToks.length));
 
       if (sp.artists.length > 0) {
-        const combined = normTokens(
+        const combinedToks = normTokens(
           `${cand.artists.map((a) => a.name).join(" ")} ${cand.title}`,
-        ).join(" ");
-        const primary = normTokens(sp.artists[0]).join(" ");
-        if (primary && combined.includes(primary)) score += 35;
-        else if (sp.artists.some((a) => {
-          const n = normTokens(a).join(" ");
-          return n && combined.includes(n);
-        })) score += 18;
-        else score -= 40;
+        );
+        const combined = combinedToks.join(" ");
+        const primaryToks = normTokens(sp.artists[0]);
+        const primary = primaryToks.join(" ");
+        const primaryMatched =
+          Boolean(primary) &&
+          (combined.includes(primary) ||
+            (primaryToks.length > 0 && primaryToks.every((t) => combinedToks.includes(t))));
+        if (primaryMatched) score += 35;
+        else if (
+          sp.artists.some((a) => {
+            const n = normTokens(a).join(" ");
+            return n && combined.includes(n);
+          })
+        ) {
+          score += 18;
+        } else {
+          score -= 40;
+        }
       }
 
       const rawToks = normTokens(sp.title);
@@ -771,43 +740,440 @@ export class WebYouTubeClient {
       return score;
     };
 
-    const matched: Array<Track | null> = new Array(items.length).fill(null);
+    const items = parsed.items;
+    const total = items.length;
+    onProgress?.({
+      phase: "matching",
+      completed: 0,
+      total,
+      playlist_name: parsed.name,
+    });
+
+    const results: Array<{
+      source: { title: string; artists: string[]; durationSecs: number };
+      track: Track;
+      score: number;
+      confidence: MatchConfidence;
+      alternatives: Track[];
+    } | null> = new Array(total).fill(null);
+
     let cursor = 0;
+    let completed = 0;
     const worker = async () => {
-      while (cursor < items.length) {
+      while (cursor < total) {
         const i = cursor++;
         const sp = items[i];
         const clean = stripFeat(sp.title);
         const primaryArtist = sp.artists[0] ?? "";
         const q = primaryArtist ? `${clean} ${primaryArtist}` : clean;
-        const cands = await this.searchMusic(q).catch(() => []);
-        let best: Track | null = null;
-        let bestScore = 15;
-        for (const c of cands) {
-          const s = scoreCandidate(sp, c);
-          if (s > bestScore) {
-            bestScore = s;
-            best = c;
-          }
+        let cands = await this.searchMusic(q).catch(() => []);
+        if (cands.length === 0 && clean !== sp.title) {
+          const fallbackQ = primaryArtist ? `${sp.title} ${primaryArtist}` : sp.title;
+          cands = await this.searchMusic(fallbackQ).catch(() => []);
         }
-        matched[i] = best;
+        const scored = cands
+          .map((c) => ({ score: scoreCandidate(sp, c), track: c }))
+          .sort((a, b) => b.score - a.score);
+        const bestIdx = scored.findIndex((entry) => entry.score > 15);
+        if (bestIdx >= 0) {
+          const best = scored[bestIdx];
+          const seenIds = new Set<string>([best.track.id]);
+          const alternatives: Track[] = [];
+          for (let j = 0; j < scored.length; j++) {
+            if (j === bestIdx) continue;
+            const entry = scored[j];
+            if (entry.score > -80 && !seenIds.has(entry.track.id)) {
+              seenIds.add(entry.track.id);
+              alternatives.push(entry.track);
+              if (alternatives.length >= 4) break;
+            }
+          }
+          results[i] = {
+            source: sp,
+            track: best.track,
+            score: best.score,
+            confidence: confidenceForScore(best.score),
+            alternatives,
+          };
+        }
+        completed += 1;
+        const label = sp.artists.length ? `${sp.title} — ${sp.artists.join(", ")}` : sp.title;
+        onProgress?.({
+          phase: "matching",
+          completed,
+          total,
+          label,
+          playlist_name: parsed.name,
+        });
       }
     };
-    await Promise.all(Array.from({ length: Math.min(4, items.length) }, () => worker()));
+    await Promise.all(Array.from({ length: Math.min(4, total) }, () => worker()));
 
     const tracks: Track[] = [];
-    for (let i = 0; i < items.length; i++) {
-      const m = matched[i];
-      if (m) tracks.push(m);
-      else {
+    const matchedItems: Array<{
+      source: { title: string; artists: string[]; durationSecs: number };
+      track: Track;
+      score: number;
+      confidence: MatchConfidence;
+      alternatives: Track[];
+    }> = [];
+    const skippedTracks = [...parsed.skippedTracks];
+    const skippedItems = [...parsed.skippedItems];
+
+    for (let i = 0; i < total; i++) {
+      const m = results[i];
+      if (m) {
+        tracks.push(m.track);
+        matchedItems.push(m);
+      } else {
         const sp = items[i];
-        skippedTracks.push(sp.artists.length ? `${sp.title} — ${sp.artists.join(", ")}` : sp.title);
+        skippedTracks.push(
+          sp.artists.length ? `${sp.title} — ${sp.artists.join(", ")}` : sp.title,
+        );
+        skippedItems.push({
+          title: sp.title,
+          artists: sp.artists,
+          duration_secs: sp.durationSecs,
+          reason: "unmatched",
+        });
       }
     }
     if (tracks.length === 0) {
-      throw new Error("Could not match any tracks from this Spotify playlist on YouTube Music");
+      throw new Error("Could not match any tracks from this Spotify source on YouTube Music");
     }
-    return { name, tracks, sourceTotal, skippedTracks, truncatedAtLimit };
+    onProgress?.({
+      phase: "saving",
+      completed: total,
+      total,
+      playlist_name: parsed.name,
+    });
+    return {
+      kind: parsed.kind,
+      sourceId: parsed.sourceId,
+      name: parsed.name,
+      tracks,
+      matchedItems,
+      sourceTotal: parsed.sourceTotal,
+      skippedTracks,
+      skippedItems,
+      truncatedAtLimit: parsed.truncatedAtLimit,
+    };
+  }
+
+  private splitSpotifyArtists(raw: string): string[] {
+    const normalized = raw.replace(/\u00a0/g, " ");
+    const sep = normalized.includes(";") ? ";" : ",";
+    return normalized
+      .split(sep)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  async importSpotifyPlaylist(
+    urlOrId: string,
+    onProgress?: (progress: SpotifyImportProgress) => void,
+  ) {
+    onProgress?.({ phase: "fetching", completed: 0, total: 0 });
+    const kindFromSeg = (seg?: string): SpotifyEntityKind | null => {
+      if (seg === "playlist" || seg === "album" || seg === "track" || seg === "artist") {
+        return seg;
+      }
+      return null;
+    };
+    const extractTarget = (raw: string): { kind: SpotifyEntityKind; id: string } => {
+      const trimmed = raw.trim();
+      if (!trimmed) throw new Error("Spotify URL, URI, or ID cannot be empty");
+      if (trimmed.startsWith("spotify:")) {
+        const parts = trimmed.slice("spotify:".length).split(":");
+        const kind = kindFromSeg(parts[0]);
+        const id = parts[1]?.trim() ?? "";
+        if (kind && /^[A-Za-z0-9]{1,64}$/.test(id)) return { kind, id };
+        throw new Error("Invalid or unsupported Spotify URI");
+      }
+      if (/^https?:\/\//i.test(trimmed)) {
+        const parsed = new URL(trimmed);
+        const segs = parsed.pathname.split("/").filter(Boolean);
+        for (let i = 0; i < segs.length; i++) {
+          const kind = kindFromSeg(segs[i]);
+          if (kind) {
+            const id = segs[i + 1];
+            if (id && /^[A-Za-z0-9]{1,64}$/.test(id)) return { kind, id };
+            throw new Error(`Missing or invalid Spotify ${kind} ID in URL`);
+          }
+        }
+        throw new Error("Expected a Spotify playlist, album, track, or artist URL");
+      }
+      if (/^[A-Za-z0-9]{15,64}$/.test(trimmed)) return { kind: "playlist", id: trimmed };
+      throw new Error("Unrecognized Spotify link");
+    };
+
+    let targetInput = urlOrId.trim();
+    if (/^https?:\/\/(spotify\.link|spoti\.fi)\//i.test(targetInput)) {
+      const res = await this.proxyFetch(targetInput);
+      const finalHeader = res.headers.get("x-final-url")?.trim();
+      if (finalHeader) {
+        targetInput = finalHeader;
+      } else if (res.url && !res.url.includes("/api/yt-proxy")) {
+        targetInput = res.url;
+      }
+    }
+
+    const target = extractTarget(targetInput);
+    return this.importSpotifyTarget(target.kind, target.id, onProgress);
+  }
+
+  async importSpotifyTarget(
+    kind: SpotifyEntityKind,
+    entityId: string,
+    onProgress?: (progress: SpotifyImportProgress) => void,
+  ) {
+    onProgress?.({ phase: "fetching", completed: 0, total: 0 });
+    const segment = kind === "csv" ? "playlist" : kind;
+    const resp = await this.proxyFetch(`https://open.spotify.com/embed/${segment}/${entityId}`, {
+      headers: { "Accept-Language": "en-US,en;q=0.9" },
+    });
+    if (!resp.ok) {
+      throw new Error(`Spotify returned HTTP ${resp.status}. Make sure playlists are public.`);
+    }
+
+    const html = await resp.text();
+    const match = html.match(/<script\s+id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+    if (!match?.[1]) {
+      throw new Error("Could not parse Spotify page");
+    }
+
+    const data = JSON.parse(match[1]) as {
+      props?: {
+        pageProps?: {
+          status?: number;
+          state?: {
+            data?: {
+              entity?: {
+                type?: string;
+                name?: string;
+                title?: string;
+                subtitle?: string;
+                duration?: number;
+                artists?: Array<{ name?: string }> | { name?: string };
+                trackList?: Array<{
+                  title?: string;
+                  subtitle?: string;
+                  duration?: number;
+                  entityType?: string;
+                }>;
+              };
+            };
+          };
+        };
+      };
+    };
+
+    const pageProps = data.props?.pageProps;
+    if (pageProps?.status && pageProps.status >= 400) {
+      throw new Error(
+        "Spotify item was not found or is private. Make sure playlists are set to Public.",
+      );
+    }
+
+    const entity = pageProps?.state?.data?.entity;
+    if (!entity) {
+      throw new Error("Spotify metadata unavailable. Private playlists cannot be imported.");
+    }
+
+    const resolvedKind: SpotifyEntityKind =
+      entity.type === "album" ||
+      entity.type === "track" ||
+      entity.type === "artist" ||
+      entity.type === "playlist"
+        ? entity.type
+        : kind;
+
+    if (resolvedKind === "track") {
+      const title = (entity.name || entity.title || "").trim();
+      if (!title) throw new Error("Spotify track is missing a title");
+      let artists: string[] = [];
+      if (Array.isArray(entity.artists)) {
+        artists = entity.artists.map((a) => (a.name ?? "").trim()).filter(Boolean);
+      } else if (entity.artists && typeof entity.artists === "object" && entity.artists.name) {
+        artists = [entity.artists.name.trim()];
+      } else if (entity.subtitle) {
+        artists = this.splitSpotifyArtists(entity.subtitle);
+      }
+      const durationSecs = entity.duration ? Math.round(entity.duration / 1000) : 0;
+      return this.matchSpotifyItems(
+        {
+          kind: "track",
+          sourceId: entityId,
+          name: title,
+          items: [{ title, artists, durationSecs }],
+          skippedTracks: [],
+          skippedItems: [],
+          sourceTotal: 1,
+          truncatedAtLimit: false,
+        },
+        onProgress,
+      );
+    }
+
+    const rawList = entity.trackList ?? [];
+    if (rawList.length === 0) {
+      throw new Error("This Spotify item is empty or private/unavailable.");
+    }
+
+    const rawName = (
+      entity.name ||
+      entity.title ||
+      (resolvedKind === "album"
+        ? "Spotify Album"
+        : resolvedKind === "artist"
+          ? "Spotify Artist"
+          : "Spotify Playlist")
+    ).trim();
+    const name =
+      resolvedKind === "artist" && !rawName.toLowerCase().includes("top tracks")
+        ? `${rawName} — Top Tracks`
+        : rawName;
+    const fallbackAlbumArtists =
+      resolvedKind === "album" && entity.subtitle
+        ? this.splitSpotifyArtists(entity.subtitle)
+        : [];
+    const sourceTotal = rawList.length;
+    const truncatedAtLimit = resolvedKind === "playlist" && sourceTotal >= 100;
+    const skippedTracks: string[] = [];
+    const skippedItems: SpotifySkippedItem[] = [];
+    const items: Array<{ title: string; artists: string[]; durationSecs: number }> = [];
+
+    for (const item of rawList) {
+      const title = (item.title ?? "").trim();
+      if (!title) continue;
+      if (item.entityType && item.entityType !== "track") {
+        const reason = `${item.entityType}, unsupported`;
+        skippedTracks.push(`${title} (${reason})`);
+        skippedItems.push({ title, reason });
+        continue;
+      }
+      let artists = this.splitSpotifyArtists(item.subtitle ?? "");
+      if (artists.length === 0 && fallbackAlbumArtists.length > 0) {
+        artists = [...fallbackAlbumArtists];
+      }
+      const durationSecs = item.duration ? Math.round(item.duration / 1000) : 0;
+      items.push({ title, artists, durationSecs });
+    }
+
+    return this.matchSpotifyItems(
+      {
+        kind: resolvedKind,
+        sourceId: entityId,
+        name,
+        items,
+        skippedTracks,
+        skippedItems,
+        sourceTotal,
+        truncatedAtLimit,
+      },
+      onProgress,
+    );
+  }
+
+  async importSpotifyCsv(
+    csvContent: string,
+    playlistName?: string,
+    onProgress?: (progress: SpotifyImportProgress) => void,
+  ) {
+    const cleaned = csvContent.replace(/^\uFEFF/, "");
+    const rows: string[][] = [];
+    let row: string[] = [];
+    let field = "";
+    let inQuotes = false;
+    for (let i = 0; i < cleaned.length; i++) {
+      const c = cleaned[i];
+      if (inQuotes) {
+        if (c === '"') {
+          if (cleaned[i + 1] === '"') {
+            field += '"';
+            i++;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          field += c;
+        }
+      } else if (c === '"' && field.length === 0) {
+        inQuotes = true;
+      } else if (c === ",") {
+        row.push(field.trim());
+        field = "";
+      } else if (c === "\r" || c === "\n") {
+        if (c === "\r" && cleaned[i + 1] === "\n") i++;
+        row.push(field.trim());
+        field = "";
+        if (row.some((cell) => cell.length > 0)) rows.push(row);
+        row = [];
+      } else {
+        field += c;
+      }
+    }
+    row.push(field.trim());
+    if (row.some((cell) => cell.length > 0)) rows.push(row);
+
+    if (rows.length < 2) {
+      throw new Error("CSV file must include a header row and at least one track row");
+    }
+    const headers = rows[0].map((h) => h.toLowerCase());
+    const findCol = (names: string[]) => headers.findIndex((h) => names.includes(h));
+    const titleCol = findCol(["track name", "title", "track", "name", "song"]);
+    if (titleCol < 0) {
+      throw new Error("CSV is missing a track title column (expected 'Track Name' or 'Title')");
+    }
+    const artistCol = findCol(["artist name(s)", "artist name", "artist(s)", "artists", "artist"]);
+    const durationCol = findCol([
+      "duration (ms)",
+      "track duration (ms)",
+      "duration_ms",
+      "duration",
+      "length",
+    ]);
+    const isMs = durationCol >= 0 && headers[durationCol].includes("ms");
+
+    const parseDur = (raw: string): number => {
+      const t = raw.trim();
+      if (!t) return 0;
+      if (t.includes(":")) {
+        const parts = t.split(":").map((p) => Number.parseInt(p.trim(), 10));
+        if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+        return parts.reduce((acc, n) => acc * 60 + n, 0);
+      }
+      const n = Number.parseFloat(t);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      return isMs || n > 14400 ? Math.round(n / 1000) : Math.round(n);
+    };
+
+    const dataRows = rows.slice(1);
+    const truncatedAtLimit = dataRows.length > 5000;
+    const items: Array<{ title: string; artists: string[]; durationSecs: number }> = [];
+    for (const r of dataRows.slice(0, 5000)) {
+      const title = (r[titleCol] ?? "").trim();
+      if (!title) continue;
+      const artists = artistCol >= 0 ? this.splitSpotifyArtists(r[artistCol] ?? "") : [];
+      const durationSecs = durationCol >= 0 ? parseDur(r[durationCol] ?? "") : 0;
+      items.push({ title, artists, durationSecs });
+    }
+    if (items.length === 0) {
+      throw new Error("No valid tracks were found in the CSV file");
+    }
+
+    return this.matchSpotifyItems(
+      {
+        kind: "csv",
+        name: playlistName?.trim() || "Spotify CSV Import",
+        items,
+        skippedTracks: [],
+        skippedItems: [],
+        sourceTotal: items.length,
+        truncatedAtLimit,
+      },
+      onProgress,
+    );
   }
 
   async fetchSponsorBlockSegments(videoId: string): Promise<SponsorSegment[]> {

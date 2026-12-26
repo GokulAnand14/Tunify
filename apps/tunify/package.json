@@ -1,6 +1,6 @@
 {
   "name": "@tunify/app",
-  "version": "1.0.0-beta",
+  "version": "1.5.0-beta",
   "private": true,
   "type": "module",
   "scripts": {
@@ -14,7 +14,6 @@
     "@tauri-apps/api": "^2.4.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
     "@tauri-apps/plugin-process": "^2.4.0",
-    "@tauri-apps/plugin-updater": "^2.14.1",
     "@tunify/shared-types": "workspace:*",
     "@tunify/ui": "workspace:*"
   },

@@ -100,6 +100,31 @@
     throw lastErr;
   }
 
+  async function proxyPostJson(targetUrl, headers, bodyStr) {
+    let lastErr;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const resp = await fetch(PROXY_BASE + "/yt-proxy", {
+          method: "POST",
+          headers: {
+            "x-target-url": targetUrl,
+            "x-target-method": "POST",
+            "x-target-headers": JSON.stringify(headers),
+          },
+          body: bodyStr,
+        });
+        if (!resp.ok) {
+          throw new Error("HTTP " + resp.status + " for " + targetUrl);
+        }
+        return await resp.json();
+      } catch (err) {
+        lastErr = err;
+        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
+  }
+
   function loadScriptTag(src) {
     return new Promise((resolve, reject) => {
       const s = document.createElement("script");
@@ -158,19 +183,27 @@
       // fall through to WAA Create endpoint
     }
 
-    const createResp = await fetch("https://www.youtube.com/api/jnn/v1/Create", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json+protobuf",
-        "x-goog-api-key": GOOG_API_KEY,
-        "x-user-agent": "grpc-web-javascript/0.1",
-      },
-      body: JSON.stringify([REQUEST_KEY]),
-    });
-    if (!createResp.ok) {
-      throw new Error("BotGuard Create HTTP " + createResp.status);
+    const createUrl = "https://www.youtube.com/api/jnn/v1/Create";
+    const createHeaders = {
+      "content-type": "application/json+protobuf",
+      "x-goog-api-key": GOOG_API_KEY,
+      "x-user-agent": "grpc-web-javascript/0.1",
+    };
+    const createBody = JSON.stringify([REQUEST_KEY]);
+    let raw;
+    try {
+      const createResp = await fetch(createUrl, {
+        method: "POST",
+        headers: createHeaders,
+        body: createBody,
+      });
+      if (!createResp.ok) {
+        throw new Error("BotGuard Create HTTP " + createResp.status);
+      }
+      raw = await createResp.json();
+    } catch (_eDirect) {
+      raw = await proxyPostJson(createUrl, createHeaders, createBody);
     }
-    const raw = await createResp.json();
     const ch = parseCreateChallenge(raw);
     if (!ch) {
       throw new Error("Invalid BotGuard Create challenge payload");
@@ -237,21 +270,28 @@
       asyncSnapshotFn((resp) => resolve(resp), [undefined, undefined, webPoSignalOutput, undefined]);
     });
 
+    const itUrl = "https://www.youtube.com/api/jnn/v1/GenerateIT";
+    const itHeaders = {
+      "content-type": "application/json+protobuf",
+      "x-goog-api-key": GOOG_API_KEY,
+      "x-user-agent": "grpc-web-javascript/0.1",
+    };
+    const itBody = JSON.stringify([REQUEST_KEY, bgResponse]);
     let itJson;
     try {
-      const itResp = await fetch("https://www.youtube.com/api/jnn/v1/GenerateIT", {
+      const itResp = await fetch(itUrl, {
         method: "POST",
-        headers: {
-          "content-type": "application/json+protobuf",
-          "x-goog-api-key": GOOG_API_KEY,
-          "x-user-agent": "grpc-web-javascript/0.1",
-        },
-        body: JSON.stringify([REQUEST_KEY, bgResponse]),
+        headers: itHeaders,
+        body: itBody,
       });
       if (!itResp.ok) throw new Error("HTTP " + itResp.status);
       itJson = await itResp.json();
-    } catch (e) {
-      throw new Error("fetch GenerateIT: " + (e && e.message ? e.message : e));
+    } catch (_eDirect) {
+      try {
+        itJson = await proxyPostJson(itUrl, itHeaders, itBody);
+      } catch (e) {
+        throw new Error("fetch GenerateIT: " + (e && e.message ? e.message : e));
+      }
     }
 
     const getMinter = webPoSignalOutput[0];

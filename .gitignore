@@ -28,5 +28,12 @@ apps/mobile/android/capacitor-cordova-android-plugins/
 *.sqlite
 *.sqlite3
 *.log
+# Promo media & caches
+apps/promo/out/
+apps/promo/references/
+apps/promo/public/audio/
+**/__pycache__/
+*.pyc
+
 .DS_Store
 Thumbs.db

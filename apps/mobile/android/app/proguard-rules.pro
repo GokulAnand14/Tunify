@@ -1,21 +1,21 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# Keep JNI bridge classes, callbacks, and native methods intact under R8/ProGuard.
+-keep class dev.tunify.app.TunifyNative { *; }
+-keep class dev.tunify.app.TunifyNative$* { *; }
+-keep interface dev.tunify.app.TunifyNativeCallback { *; }
+-keep class * implements dev.tunify.app.TunifyNativeCallback { *; }
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Keep WebView @JavascriptInterface bridges for BotGuard and SABR extraction.
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class dev.tunify.app.BotGuardWorker$JsBridge { *; }
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
-
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep Capacitor plugin methods and Media3 service / ContentProvider entrypoints.
+-keep @com.getcapacitor.annotation.CapacitorPlugin class * { *; }
+-keepclassmembers class * extends com.getcapacitor.Plugin {
+    @com.getcapacitor.PluginMethod <methods>;
+}
+-keep class dev.tunify.app.TunifyEnginePlugin { *; }
+-keep class dev.tunify.app.TunifyMediaService { *; }
+-keep class dev.tunify.app.TunifyArtworkProvider { *; }

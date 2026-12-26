@@ -27,6 +27,9 @@
 
   let phraseInput = $state("");
   let cancelBtn = $state<HTMLButtonElement | null>(null);
+  let modalEl = $state<HTMLDivElement | null>(null);
+  let previouslyFocused: HTMLElement | null = null;
+  let wasOpen = false;
 
   let phraseValid = $derived(
     !requirePhrase || phraseInput.trim().toUpperCase() === requirePhrase.toUpperCase(),
@@ -34,10 +37,39 @@
 
   $effect(() => {
     if (open) {
+      if (!wasOpen) {
+        wasOpen = true;
+        previouslyFocused =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      }
       phraseInput = "";
       queueMicrotask(() => cancelBtn?.focus());
+    } else if (wasOpen) {
+      wasOpen = false;
+      const prev = previouslyFocused;
+      previouslyFocused = null;
+      queueMicrotask(() => prev?.focus());
     }
   });
+
+  function trapTab(e: KeyboardEvent) {
+    if (e.key !== "Tab" || !modalEl) return;
+    const focusables = Array.from(
+      modalEl.querySelectorAll<HTMLElement>(
+        "button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex='-1'])",
+      ),
+    );
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
 </script>
 
 {#if open}
@@ -55,10 +87,12 @@
       if (e.key === "Escape" && !busy) {
         e.preventDefault();
         onCancel();
+        return;
       }
+      trapTab(e);
     }}
   >
-    <div class="danger-modal">
+    <div class="danger-modal" bind:this={modalEl}>
       <div class="danger-wedge" aria-hidden="true"></div>
       <div class="danger-wm mono" aria-hidden="true">DANGER</div>
 
