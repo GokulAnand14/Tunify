@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      skip_desktop:
+        description: "Skip desktop rebuilds (reuse already-uploaded release assets)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -47,6 +53,7 @@ jobs:
   desktop:
     name: Desktop (${{ matrix.os }})
     needs: prepare-release
+    if: ${{ !inputs.skip_desktop }}
     strategy:
       fail-fast: false
       matrix:
@@ -162,23 +169,35 @@ jobs:
             echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > app/release.keystore
             export TUNIFY_ANDROID_KEYSTORE_PATH="$(pwd)/app/release.keystore"
             ./gradlew assembleRelease --no-daemon --max-workers=2
-            APK_REL="apps/mobile/android/app/build/outputs/apk/release/app-release.apk"
+            REL_DIR="apps/mobile/android/app/build/outputs/apk/release"
+            if [ -f "${GITHUB_WORKSPACE}/${REL_DIR}/app-universal-release.apk" ]; then
+              cp -f "${GITHUB_WORKSPACE}/${REL_DIR}/app-universal-release.apk" "${GITHUB_WORKSPACE}/${REL_DIR}/app-release.apk"
+            fi
+            APK_REL="${REL_DIR}/app-release.apk"
           elif [ "${IS_PRERELEASE}" = "true" ]; then
             echo "::warning::ANDROID_KEYSTORE_BASE64 is missing; building debug-signed APK for prerelease."
             ./gradlew assembleDebug --no-daemon --max-workers=2
-            APK_REL="apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk"
+            DBG_DIR="apps/mobile/android/app/build/outputs/apk/debug"
+            if [ -f "${GITHUB_WORKSPACE}/${DBG_DIR}/app-universal-debug.apk" ] && [ ! -f "${GITHUB_WORKSPACE}/${DBG_DIR}/app-debug.apk" ]; then
+              cp -f "${GITHUB_WORKSPACE}/${DBG_DIR}/app-universal-debug.apk" "${GITHUB_WORKSPACE}/${DBG_DIR}/app-debug.apk"
+            fi
+            APK_REL="${DBG_DIR}/app-debug.apk"
           else
             echo "::error::ANDROID_KEYSTORE_BASE64 is required for stable (non-prerelease) Android builds."
             exit 1
           fi
           cd "${GITHUB_WORKSPACE}"
-          test -f "${APK_REL}"
+          if [ ! -f "${APK_REL}" ]; then
+            echo "::error::Expected APK not found at ${APK_REL}. Available APKs:"
+            find apps/mobile/android/app/build/outputs/apk -type f -name '*.apk' || true
+            exit 1
+          fi
           APK_DIR="$(dirname "${APK_REL}")"
           APK_NAME="$(basename "${APK_REL}")"
           SHA_HEX="$(sha256sum "${APK_REL}" | awk '{print $1}')"
           echo "${SHA_HEX}  ${APK_NAME}" > "${APK_REL}.sha256"
-          echo "${SHA_HEX}  ${APK_NAME}" > "${APK_DIR}/SHA256SUMS.txt"
-          echo "apk_path=${APK_REL}" >> "$GITHUB_ENV"
+          (cd "${APK_DIR}" && sha256sum *.apk > SHA256SUMS.txt)
+          echo "apk_glob=${APK_DIR}/*.apk" >> "$GITHUB_ENV"
           echo "apk_sha256_path=${APK_REL}.sha256" >> "$GITHUB_ENV"
           echo "sha256sums_path=${APK_DIR}/SHA256SUMS.txt" >> "$GITHUB_ENV"
 
@@ -198,13 +217,14 @@ jobs:
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
           files: |
-            ${{ env.apk_path }}
+            ${{ env.apk_glob }}
             ${{ env.apk_sha256_path }}
             ${{ env.sha256sums_path }}
 
   publish-updater-manifest:
     name: Publish Updater Manifest
     needs: [prepare-release, desktop, android]
+    if: ${{ always() && needs.prepare-release.result == 'success' && needs.android.result == 'success' && (needs.desktop.result == 'success' || needs.desktop.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - name: Build deterministic latest.json from release assets
